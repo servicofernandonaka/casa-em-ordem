@@ -17,7 +17,7 @@ const STYLES = [
   ['aconchegante', 'Aconchego', 'aconchegante, organizado mas com cara de lar', 'heart', 'Cara de lar'],
 ];
 const GEMINI_URL = 'https://gemini.google.com/app';
-const APP_VERSION = '9';
+const APP_VERSION = '10';
 
 const roomOf = (id) => ROOMS.find((r) => r[0] === id) || ROOMS[ROOMS.length - 1];
 const styleOf = (id) => STYLES.find((s) => s[0] === id) || STYLES[0];
@@ -415,7 +415,7 @@ const settings = (() => {
     // Ordem: escolha manual (Avançado) > modelos detectados na chave > reserva fixa
     get textModels() {
       if (s.textModel) return list(s.textModel);
-      return [...new Set([...(s.found?.text || []), ...list(DEFAULT_MODELS.text)])];
+      return [...new Set([...alternate(s.found?.text || []), ...list(DEFAULT_MODELS.text)])].slice(0, 8);
     },
     get imageModels() {
       if (s.imageModel) return list(s.imageModel);
@@ -427,6 +427,18 @@ const settings = (() => {
   };
 })();
 const hasKey = () => !!settings.key;
+
+// Intercala: flash mais novo, lite mais novo, flash seguinte, lite seguinte…
+function alternate(names) {
+  const stable = names.filter((n) => !/preview|exp/i.test(n));
+  const flash = stable.filter((n) => !/lite/.test(n)), lite = stable.filter((n) => /lite/.test(n));
+  const out = [];
+  for (let i = 0; i < Math.max(flash.length, lite.length); i++) {
+    if (flash[i]) out.push(flash[i]);
+    if (lite[i]) out.push(lite[i]);
+  }
+  return [...out, ...names.filter((n) => /preview|exp/i.test(n))];
+}
 
 const API = 'https://generativelanguage.googleapis.com/v1beta';
 class ApiError extends Error {
@@ -464,17 +476,20 @@ async function geminiOnce(path, { body, method = 'POST', key = settings.key, tim
   if (r.status === 400 && /api.?key/i.test(raw)) fail('Chave inválida. Confira nas configurações.', 'key');
   if (r.status === 401 || r.status === 403) fail('A chave não tem permissão para isso.', 'key');
   if (r.status === 404) fail('Modelo não disponível para esta chave.', 'model');
-  if (r.status === 429) fail(/limit:\s*0\b/.test(raw) ? 'O plano gratuito não inclui este recurso.' : 'A cota gratuita acabou por agora.', /limit:\s*0\b/.test(raw) ? 'noquota' : 'quota');
+  if (r.status === 429) {
+    const hard = /limit:\s*0\b|billing|plan\b/i.test(raw);
+    fail(hard ? 'A cota gratuita deste modelo acabou ou não existe.' : 'Muitos pedidos por minuto.', hard ? 'noquota' : 'quota');
+  }
   if (r.status >= 500) fail('O Gemini está sobrecarregado agora.', 'busy');
   fail(raw || `Erro ${r.status} no Gemini.`, 'other');
 }
 
 // Repete quando o servidor está ocupado ou limitou por minuto
 async function gemini(path, opts = {}) {
-  const waits = [2000, 5000];
+  const waits = opts.last === false ? [1500] : [2000, 5000];
   for (let i = 0; ; i++) {
     try { return await geminiOnce(path, opts); } catch (e) {
-      const retry = (e.kind === 'busy' && i < waits.length) || (e.kind === 'quota' && i < 1);
+      const retry = (e.kind === 'busy' && i < waits.length) || (e.kind === 'quota' && i < 1 && opts.last !== false);
       if (!retry) throw e;
       opts.notify?.(`Gemini ocupado, tentando de novo (${i + 2}/${waits.length + 1})…`);
       await sleep(e.kind === 'quota' ? 8000 : waits[i]);
@@ -491,13 +506,13 @@ async function withModels(models, fn, notify) {
     const m = queue[i];
     try {
       if (i > 0) notify?.(`Tentando outro modelo: ${m}…`);
-      return await fn(m);
+      return await fn(m, i === queue.length - 1);
     } catch (e) {
       log.push(`${m} → ${e.status ? `HTTP ${e.status}` : e.kind}: ${(e.raw || e.message).slice(0, 180)}`);
       // O Google às vezes indica o substituto: "use models/gemini-x"
       const hint = (e.raw || '').match(/use (?:models\/)?(gemini-[\w.-]+)/i)?.[1]?.replace(/[.-]+$/, '');
       if (hint && !queue.includes(hint)) queue.splice(i + 1, 0, hint);
-      const canMove = ['model', 'busy', 'quota', 'noquota', 'timeout', 'other', 'thinking'].includes(e.kind);
+      const canMove = ['model', 'busy', 'quota', 'noquota', 'timeout', 'other', 'thinking', 'network'].includes(e.kind);
       if (!canMove || i === queue.length - 1) {
         const when = new Date().toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
         e.detail = `Tentativa de ${when} · app versão ${APP_VERSION}\n${log.join('\n')}`;
@@ -571,7 +586,7 @@ async function apiPlan(a, notify, job) {
     base({}),
   ];
   const j = await withModels(settings.textModels,
-    (m) => withVariants(m, variants(m), (body) => gemini(`models/${m}:generateContent`, { body, notify, job, timeout: 45000 })), notify);
+    (m, last) => withVariants(m, variants(m), (body) => gemini(`models/${m}:generateContent`, { body, notify, job, last, timeout: 45000 })), notify);
   if (j.promptFeedback?.blockReason) throw new ApiError('O Gemini recusou analisar esta foto.', 'blocked');
   const text = j.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
   let out;
@@ -596,7 +611,7 @@ async function apiImage(a, notify, job) {
     generationConfig: { responseModalities: mods },
   });
   const j = await withModels(settings.imageModels,
-    (m) => withVariants(m, [body(['TEXT', 'IMAGE']), body(['IMAGE'])], (b) => gemini(`models/${m}:generateContent`, { body: b, notify, job, timeout: 90000 })), notify);
+    (m, last) => withVariants(m, [body(['TEXT', 'IMAGE']), body(['IMAGE'])], (b) => gemini(`models/${m}:generateContent`, { body: b, notify, job, last, timeout: 90000 })), notify);
   const part = j.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
   if (!part) throw new ApiError('O Gemini não devolveu imagem desta vez.', 'noimage');
   const raw = await (await fetch(`data:${part.inlineData.mimeType || 'image/png'};base64,${part.inlineData.data}`)).blob();
