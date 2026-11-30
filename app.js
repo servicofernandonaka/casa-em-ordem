@@ -58,7 +58,8 @@ Ambiente: ${room}. Tempo que tenho para arrumar: ${a.time}. Estilo que quero: ${
 Responda em português do Brasil.
 - diagnosis: 2 ou 3 frases sobre o que mais causa a bagunça.
 - tasks: de 5 a 12 etapas na melhor ordem (primeiro lixo e o que não pertence ao ambiente, depois superfícies, depois guardar e organizar, por último limpar). Cada "text" é curto e concreto, começando com um verbo. "min" é o tempo estimado em minutos. A soma deve caber em ${a.time}.
-- tip: 1 frase para manter o ambiente arrumado.`;
+- tip: 1 frase para manter o ambiente arrumado.
+Responda apenas com JSON no formato {"diagnosis": "...", "tasks": [{"text": "...", "min": 10}], "tip": "..."}.`;
 }
 
 // Uma ida só ao app do Gemini: plano em texto agora, imagem quando a pessoa responder SIM
@@ -395,8 +396,9 @@ function fallbackCopy(text) {
    Modo automático: API do Gemini com chave gratuita
    ========================================================= */
 
+// Reserva, caso a lista de modelos da chave não possa ser consultada
 const DEFAULT_MODELS = {
-  text: 'gemini-2.5-flash, gemini-flash-latest, gemini-2.5-flash-lite, gemini-flash-lite-latest',
+  text: 'gemini-3.8-flash, gemini-flash-latest, gemini-3.5-flash-lite, gemini-flash-lite-latest',
   image: 'gemini-2.5-flash-image',
 };
 const settings = (() => {
@@ -407,10 +409,19 @@ const settings = (() => {
   const list = (v) => v.split(',').map((x) => x.trim()).filter(Boolean);
   return {
     get key() { return s.key || ''; },
-    set key(v) { s.key = String(v || '').trim(); persist(); },
-    get raw() { return { textModel: s.textModel || DEFAULT_MODELS.text, imageModel: s.imageModel || DEFAULT_MODELS.image }; },
-    get textModels() { return list(this.raw.textModel); },
-    get imageModels() { return list(this.raw.imageModel); },
+    set key(v) { s.key = String(v || '').trim(); s.found = undefined; persist(); },
+    get raw() { return { textModel: s.textModel || '', imageModel: s.imageModel || '' }; },
+    // Ordem: escolha manual (Avançado) > modelos detectados na chave > reserva fixa
+    get textModels() {
+      if (s.textModel) return list(s.textModel);
+      return [...new Set([...(s.found?.text || []), ...list(DEFAULT_MODELS.text)])];
+    },
+    get imageModels() {
+      if (s.imageModel) return list(s.imageModel);
+      return [...new Set([...(s.found?.image || []), ...list(DEFAULT_MODELS.image)])];
+    },
+    get found() { return s.found || null; },
+    set found(v) { s.found = v; persist(); },
     setModels(t, i) { s.textModel = t.trim() || undefined; s.imageModel = i.trim() || undefined; persist(); },
   };
 })();
@@ -462,10 +473,6 @@ async function gemini(path, opts = {}) {
   const waits = [2000, 5000];
   for (let i = 0; ; i++) {
     try { return await geminiOnce(path, opts); } catch (e) {
-      if (e.kind === 'thinking' && opts.body?.generationConfig?.thinkingConfig) {
-        delete opts.body.generationConfig.thinkingConfig;
-        i--; continue;
-      }
       const retry = (e.kind === 'busy' && i < waits.length) || (e.kind === 'quota' && i < 1);
       if (!retry) throw e;
       opts.notify?.(`Gemini ocupado, tentando de novo (${i + 2}/${waits.length + 1})…`);
@@ -478,19 +485,46 @@ async function gemini(path, opts = {}) {
 // Tenta os modelos na ordem; passa para o próximo se o atual não existir, estiver ocupado ou sem cota.
 async function withModels(models, fn, notify) {
   const log = [];
-  for (const [i, m] of models.entries()) {
+  const queue = [...models];
+  for (let i = 0; i < queue.length; i++) {
+    const m = queue[i];
     try {
       if (i > 0) notify?.(`Tentando outro modelo: ${m}…`);
       return await fn(m);
     } catch (e) {
       log.push(`${m} → ${e.status ? `HTTP ${e.status}` : e.kind}: ${(e.raw || e.message).slice(0, 180)}`);
-      if (!['model', 'busy', 'quota', 'noquota', 'timeout'].includes(e.kind) || i === models.length - 1) {
+      // O Google às vezes indica o substituto: "use models/gemini-x"
+      const hint = (e.raw || '').match(/use (?:models\/)?(gemini-[\w.-]+)/i)?.[1]?.replace(/[.-]+$/, '');
+      if (hint && !queue.includes(hint)) queue.splice(i + 1, 0, hint);
+      const canMove = ['model', 'busy', 'quota', 'noquota', 'timeout', 'other', 'thinking'].includes(e.kind);
+      if (!canMove || i === queue.length - 1) {
         e.detail = log.join('\n');
         throw e;
       }
     }
   }
   throw new ApiError('Nenhum modelo configurado.', 'model');
+}
+
+// Pergunta ao Google quais modelos esta chave pode usar e ordena dos mais novos aos mais antigos
+const verOf = (n) => parseFloat(n.match(/gemini-(\d+(?:\.\d+)?)/)?.[1] || '0');
+const isPreview = (n) => /preview|exp/i.test(n);
+async function discoverModels(key = settings.key) {
+  const j = await geminiOnce('models?pageSize=1000', { method: 'GET', key, timeout: 15000 });
+  const names = (j.models || [])
+    .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+    .map((m) => m.name.replace(/^models\//, ''));
+  const order = (a, b) => isPreview(a) - isPreview(b) || /lite/.test(a) - /lite/.test(b) || verOf(b) - verOf(a);
+  const text = names.filter((n) => /^gemini-.*flash/.test(n) && !/image|tts|audio|live|embed|native|thinking/.test(n)).sort(order);
+  const image = names.filter((n) => /^gemini-.*image/.test(n)).sort(order);
+  return { text, image, at: Date.now() };
+}
+let discoverFailedAt = 0;
+async function ensureModels() {
+  const f = settings.found;
+  if (f && Date.now() - f.at < 3 * 864e5) return;
+  if (Date.now() - discoverFailedAt < 10 * 60e3) return; // falhou há pouco: usa a reserva
+  try { settings.found = await discoverModels(); } catch { discoverFailedAt = Date.now(); }
 }
 
 const blobToB64 = (blob) => new Promise((res, rej) => {
@@ -500,30 +534,46 @@ const blobToB64 = (blob) => new Promise((res, rej) => {
   fr.readAsDataURL(blob);
 });
 
+// Tenta o pedido completo e, se o modelo recusar um parâmetro (HTTP 400), versões mais simples
+async function withVariants(m, variants, call) {
+  for (let v = 0; v < variants.length; v++) {
+    try { return await call(variants[v]); } catch (e) {
+      if (e.status === 400 && e.kind !== 'key' && v < variants.length - 1) continue;
+      throw e;
+    }
+  }
+}
+
 async function apiPlan(a, notify, job) {
+  await ensureModels();
   const data = await blobToB64(a.before);
-  const body = {
+  const base = (cfg) => ({
     contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/jpeg', data } }, { text: planPromptApi(a) }] }],
-    generationConfig: {
-      temperature: 0.4,
-      thinkingConfig: { thinkingBudget: 0 },
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: 'OBJECT',
-        properties: {
-          diagnosis: { type: 'STRING' },
-          tasks: { type: 'ARRAY', items: { type: 'OBJECT', properties: { text: { type: 'STRING' }, min: { type: 'INTEGER' } }, required: ['text', 'min'] } },
-          tip: { type: 'STRING' },
-        },
-        required: ['diagnosis', 'tasks', 'tip'],
-      },
+    generationConfig: { temperature: 0.4, ...cfg },
+  });
+  const schema = {
+    type: 'OBJECT',
+    properties: {
+      diagnosis: { type: 'STRING' },
+      tasks: { type: 'ARRAY', items: { type: 'OBJECT', properties: { text: { type: 'STRING' }, min: { type: 'INTEGER' } }, required: ['text', 'min'] } },
+      tip: { type: 'STRING' },
     },
+    required: ['diagnosis', 'tasks', 'tip'],
   };
-  const j = await withModels(settings.textModels, (m) => gemini(`models/${m}:generateContent`, { body: structuredClone(body), notify, job, timeout: 45000 }), notify);
+  // Raciocínio curto deixa a resposta rápida; a geração 2.x usa "budget", a 3.x usa "level"
+  const think = (m) => (/gemini-2\./.test(m) ? { thinkingBudget: 0 } : { thinkingLevel: 'low' });
+  const variants = (m) => [
+    base({ thinkingConfig: think(m), responseMimeType: 'application/json', responseSchema: schema }),
+    base({ responseMimeType: 'application/json', responseSchema: schema }),
+    base({ responseMimeType: 'application/json' }),
+    base({}),
+  ];
+  const j = await withModels(settings.textModels,
+    (m) => withVariants(m, variants(m), (body) => gemini(`models/${m}:generateContent`, { body, notify, job, timeout: 45000 })), notify);
   if (j.promptFeedback?.blockReason) throw new ApiError('O Gemini recusou analisar esta foto.', 'blocked');
   const text = j.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
   let out;
-  try { out = JSON.parse(text); } catch {
+  try { out = JSON.parse(text.replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, '')); } catch {
     const p = parsePlan(text);
     if (p.tasks.length) return p;
     throw new ApiError('Resposta inesperada do Gemini. Tente de novo.', 'other');
@@ -537,12 +587,14 @@ async function apiPlan(a, notify, job) {
 }
 
 async function apiImage(a, notify, job) {
+  await ensureModels();
   const data = await blobToB64(a.before);
-  const body = {
+  const body = (mods) => ({
     contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/jpeg', data } }, { text: imageEditPrompt(a) }] }],
-    generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
-  };
-  const j = await withModels(settings.imageModels, (m) => gemini(`models/${m}:generateContent`, { body, notify, job, timeout: 90000 }), notify);
+    generationConfig: { responseModalities: mods },
+  });
+  const j = await withModels(settings.imageModels,
+    (m) => withVariants(m, [body(['TEXT', 'IMAGE']), body(['IMAGE'])], (b) => gemini(`models/${m}:generateContent`, { body: b, notify, job, timeout: 90000 })), notify);
   const part = j.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
   if (!part) throw new ApiError('O Gemini não devolveu imagem desta vez.', 'noimage');
   const raw = await (await fetch(`data:${part.inlineData.mimeType || 'image/png'};base64,${part.inlineData.data}`)).blob();
@@ -986,10 +1038,12 @@ function renderConfig() {
 
     <details class="panel notes reveal">
       <summary><span class="label">Avançado</span></summary>
-      <label class="fld">Modelo de texto<input id="mText" value="${esc(m.textModel)}" autocapitalize="off" spellcheck="false"></label>
-      <label class="fld">Modelo de imagem<input id="mImage" value="${esc(m.imageModel)}" autocapitalize="off" spellcheck="false"></label>
+      <p class="muted-p" style="margin-top:12px;font-size:.88rem">O app pergunta ao Google quais modelos a sua chave pode usar e escolhe os mais novos sozinho. Só preencha abaixo se quiser forçar outros.</p>
+      ${settings.found ? `<p class="hint" style="text-align:left;margin-top:8px">Detectados · texto: ${esc(settings.found.text.slice(0, 4).join(', ') || 'nenhum')}<br>imagem: ${esc(settings.found.image.slice(0, 3).join(', ') || 'nenhum')}</p>` : ''}
+      <label class="fld">Modelo de texto (opcional)<input id="mText" value="${esc(m.textModel)}" placeholder="automático" autocapitalize="off" spellcheck="false"></label>
+      <label class="fld">Modelo de imagem (opcional)<input id="mImage" value="${esc(m.imageModel)}" placeholder="automático" autocapitalize="off" spellcheck="false"></label>
       <p class="hint" style="text-align:left;margin-top:8px">Separe alternativas por vírgula: o app tenta na ordem.</p>
-      <div class="row" style="margin-top:12px"><button class="btn" data-act="reset-models">Padrões</button><button class="btn" data-act="save-models">Salvar modelos</button></div>
+      <div class="row" style="margin-top:12px"><button class="btn" data-act="reset-models">Automático</button><button class="btn" data-act="save-models">Salvar modelos</button></div>
     </details>`;
 
   const keyInput = $('#key');
@@ -1008,8 +1062,10 @@ function renderConfig() {
         btn.disabled = true;
         btn.innerHTML = `<span class="dot busy"></span> Testando…`;
         try {
-          await gemini('models?pageSize=1', { method: 'GET', key: k });
+          let found = null;
+          try { found = await discoverModels(k); } catch (err) { if (err.kind === 'key') throw err; }
           settings.key = k;
+          if (found) settings.found = found;
           fx.done();
           toast('Chave válida! Modo automático ativado.', { ms: 4000 });
           render();
@@ -1029,7 +1085,9 @@ function renderConfig() {
         return;
       case 'reset-models':
         settings.setModels('', '');
-        toast('Modelos padrão restaurados.');
+        settings.found = undefined;
+        try { settings.found = await discoverModels(); } catch { /* usa a reserva */ }
+        toast('Modelos automáticos restaurados.');
         render();
         return;
       case 'save-models':
@@ -1254,8 +1312,11 @@ async function renderDetail(id) {
   const cmp = $('.compare input[type=range]');
   if (cmp) {
     const setCmp = (v) => {
-      $('.compare .after').style.clipPath = `inset(0 0 0 ${v}%)`;
-      $('.compare .handle').style.left = `${v}%`;
+      const after = $('.compare .after'), handle = $('.compare .handle');
+      if (!after || !handle) return false; // saiu da tela no meio da animação
+      after.style.clipPath = `inset(0 0 0 ${v}%)`;
+      handle.style.left = `${v}%`;
+      return true;
     };
     cmp.addEventListener('input', () => setCmp(cmp.value));
     if (!reduceMotion && !renderDetail.demoed?.has(a.id)) {
@@ -1269,7 +1330,8 @@ async function renderDetail(id) {
         const [m0, v0] = keys[k - 1], [m1, v1] = keys[k];
         const p = (el - m0) / (m1 - m0), e = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
         const v = v0 + (v1 - v0) * e;
-        setCmp(v); cmp.value = v;
+        if (!setCmp(v)) return;
+        cmp.value = v;
         requestAnimationFrame(step);
       };
       setTimeout(() => requestAnimationFrame(step), 500);
