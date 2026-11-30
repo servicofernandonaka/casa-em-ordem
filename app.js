@@ -61,25 +61,27 @@ Responda em português do Brasil.
 - tip: 1 frase para manter o ambiente arrumado.`;
 }
 
-// Uma ida só ao app do Gemini: imagem + plano na mesma resposta
+// Uma ida só ao app do Gemini: plano em texto agora, imagem quando a pessoa responder SIM
 function combinedPrompt(a) {
   const { room, style, notes } = promptCtx(a);
   return `Você é um organizador profissional de casas. Analise a foto anexa.
 Ambiente: ${room}. Tempo que tenho para arrumar: ${a.time}. Estilo que quero: ${style}.${notes}
 
-Faça DUAS coisas nesta mesma resposta:
+Vamos em duas partes.
 
-1) PRIMEIRO, gere uma imagem editando a foto: o mesmo ambiente depois de arrumado.
-${KEEP_RULES}
-
-2) DEPOIS da imagem, escreva o plano em português, EXATAMENTE neste formato, sem tabelas:
+PARTE 1 (agora): responda SÓ com texto, sem gerar imagem, em português, EXATAMENTE neste formato, sem tabelas:
 
 DIAGNÓSTICO: (2 ou 3 frases sobre o que mais causa a bagunça)
 TAREFAS:
 1. [10 min] tarefa curta e concreta, começando com um verbo
 2. [5 min] ...
 (de 5 a 12 tarefas, na melhor ordem: primeiro lixo e o que não pertence ao ambiente, depois superfícies, depois guardar e organizar, por último limpar. Some no máximo ${a.time}.)
-DICA PARA MANTER: (1 frase)`;
+DICA PARA MANTER: (1 frase)
+
+Termine com a frase: "Responda SIM para eu gerar a imagem do ambiente arrumado."
+
+PARTE 2 (quando eu responder SIM): edite a foto que enviei mostrando o mesmo ambiente depois de arrumado, seguindo o plano.
+${KEEP_RULES}`;
 }
 
 // Só a imagem (API ou nova conversa no app): pedido completo, com a foto
@@ -96,10 +98,11 @@ ${KEEP_RULES}`;
 
 function parsePlan(raw) {
   const text = raw.replace(/\r/g, '').replace(/\*\*|__|`/g, '').replace(/^\s*#+\s*/gm, '');
-  const diagnosis = (text.match(/DIAGN[ÓO]STICO\s*:?\s*([\s\S]*?)(?=\n\s*TAREFAS|\n\s*\d+\s*[.)]|$)/i)?.[1] || '').trim();
-  const tip = (text.match(/DICA(?:\s+PARA\s+MANTER)?\s*:?\s*([\s\S]*)$/i)?.[1] || '').trim();
+  const clean = text.replace(/^.*Responda\s+["“]?SIM.*$/gim, '').trim();
+  const diagnosis = (clean.match(/DIAGN[ÓO]STICO\s*:?\s*([\s\S]*?)(?=\n\s*TAREFAS|\n\s*\d+\s*[.)]|$)/i)?.[1] || '').trim();
+  const tip = (clean.match(/DICA(?:\s+PARA\s+MANTER)?\s*:?\s*([\s\S]*)$/i)?.[1] || '').trim();
 
-  let body = text;
+  let body = clean;
   const start = body.search(/TAREFAS/i);
   if (start >= 0) body = body.slice(start);
   const end = body.search(/\n\s*DICA/i);
@@ -1039,15 +1042,15 @@ async function renderDetail(id) {
   const stage = (n, isDone, title, desc, body) => `
     <div class="stage ${isDone ? 'done' : ''} ${active === n ? 'active' : ''}" id="stage${n}">
       <span class="node">${isDone ? ic('check') : n}</span>
-      <div><h3>${title}</h3><p>${desc}</p>${body}</div>
+      <div><h3>${title}</h3><div class="desc">${desc}</div>${body}</div>
     </div>`;
   const manualStages = `
     ${stage(1, a.sentPlan, 'Enviar ao Gemini',
-      'Um pedido só: o Gemini devolve a imagem arrumada e o plano na mesma resposta. O pedido já vai copiado.',
+      'Envia a foto com o pedido já copiado: no Gemini, cole e envie. Ele responde com o plano em texto.',
       `<div class="actions"><button class="btn primary" data-act="send-combined">${ic('send')} Enviar foto ao Gemini</button></div>
        <details class="prompt"><summary>Ver o pedido</summary><pre>${esc(combinedPrompt(a))}</pre></details>`)}
-    ${stage(2, false, 'Trazer o resultado',
-      'No Gemini, segure a imagem e salve; depois toque em "Copiar" embaixo do texto. Volte aqui e carregue os dois de uma vez.',
+    ${stage(2, false, 'Ainda no Gemini, depois volte',
+      `<ol class="mini-steps"><li>Toque em <b>Copiar</b> embaixo do plano.</li><li>Responda <b>SIM</b>: ele gera a imagem arrumada. Salve a imagem.</li><li>Volte aqui, cole o texto, escolha a imagem e carregue.</li></ol>`,
       `<div class="actions">
          <textarea id="answer" placeholder="Cole aqui o texto do Gemini"></textarea>
          <div class="row"><button class="btn" data-act="paste">${ic('paste')} Colar texto</button>
