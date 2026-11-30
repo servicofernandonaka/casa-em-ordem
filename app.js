@@ -395,7 +395,10 @@ function fallbackCopy(text) {
    Modo automático: API do Gemini com chave gratuita
    ========================================================= */
 
-const DEFAULT_MODELS = { text: 'gemini-flash-latest, gemini-2.5-flash', image: 'gemini-2.5-flash-image' };
+const DEFAULT_MODELS = {
+  text: 'gemini-2.5-flash, gemini-flash-latest, gemini-2.5-flash-lite, gemini-flash-lite-latest',
+  image: 'gemini-2.5-flash-image',
+};
 const settings = (() => {
   const K = 'ceo-settings';
   let s = {};
@@ -418,7 +421,9 @@ class ApiError extends Error {
   constructor(msg, kind, status) { super(msg); this.kind = kind; this.status = status; }
 }
 
-async function gemini(path, { body, method = 'POST', key = settings.key } = {}) {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function geminiOnce(path, { body, method = 'POST', key = settings.key } = {}) {
   let r;
   try {
     r = await fetch(`${API}/${path}`, {
@@ -432,21 +437,44 @@ async function gemini(path, { body, method = 'POST', key = settings.key } = {}) 
   const j = await r.json().catch(() => ({}));
   if (r.ok) return j;
   const raw = j.error?.message || '';
-  if (r.status === 400 && /api.?key/i.test(raw)) throw new ApiError('Chave inválida. Confira nas configurações.', 'key', 400);
-  if (r.status === 401 || r.status === 403) throw new ApiError('A chave não tem permissão para isso.', 'key', r.status);
-  if (r.status === 404) throw new ApiError('Modelo não disponível para esta chave.', 'model', 404);
-  if (r.status === 429) throw new ApiError('A cota gratuita acabou ou não inclui este recurso.', 'quota', 429);
-  if (r.status >= 500) throw new ApiError('O Gemini está sobrecarregado agora. Tente de novo em instantes.', 'busy', r.status);
-  throw new ApiError(raw || `Erro ${r.status} no Gemini.`, 'other', r.status);
+  const fail = (msg, kind) => { const e = new ApiError(msg, kind, r.status); e.raw = raw; throw e; };
+  if (r.status === 400 && /api.?key/i.test(raw)) fail('Chave inválida. Confira nas configurações.', 'key');
+  if (r.status === 401 || r.status === 403) fail('A chave não tem permissão para isso.', 'key');
+  if (r.status === 404) fail('Modelo não disponível para esta chave.', 'model');
+  if (r.status === 429) fail(/limit:\s*0\b/.test(raw) ? 'O plano gratuito não inclui este recurso.' : 'A cota gratuita acabou por agora.', /limit:\s*0\b/.test(raw) ? 'noquota' : 'quota');
+  if (r.status >= 500) fail('O Gemini está sobrecarregado agora.', 'busy');
+  fail(raw || `Erro ${r.status} no Gemini.`, 'other');
 }
 
-// Tenta os modelos na ordem; só passa para o próximo se o modelo não existir.
-async function withModels(models, fn) {
-  let last;
-  for (const m of models) {
-    try { return await fn(m); } catch (e) { last = e; if (e.kind !== 'model') throw e; }
+// Repete quando o servidor está ocupado ou limitou por minuto
+async function gemini(path, opts = {}) {
+  const waits = [2000, 5000];
+  for (let i = 0; ; i++) {
+    try { return await geminiOnce(path, opts); } catch (e) {
+      const retry = (e.kind === 'busy' && i < waits.length) || (e.kind === 'quota' && i < 1);
+      if (!retry) throw e;
+      opts.notify?.(`Gemini ocupado, tentando de novo (${i + 2}/${waits.length + 1})…`);
+      await sleep(e.kind === 'quota' ? 8000 : waits[i]);
+    }
   }
-  throw last || new ApiError('Nenhum modelo configurado.', 'model');
+}
+
+// Tenta os modelos na ordem; passa para o próximo se o atual não existir, estiver ocupado ou sem cota.
+async function withModels(models, fn, notify) {
+  const log = [];
+  for (const [i, m] of models.entries()) {
+    try {
+      if (i > 0) notify?.(`Tentando outro modelo: ${m}…`);
+      return await fn(m);
+    } catch (e) {
+      log.push(`${m} → ${e.status ? `HTTP ${e.status}` : e.kind}: ${(e.raw || e.message).slice(0, 180)}`);
+      if (!['model', 'busy', 'quota', 'noquota'].includes(e.kind) || i === models.length - 1) {
+        e.detail = log.join('\n');
+        throw e;
+      }
+    }
+  }
+  throw new ApiError('Nenhum modelo configurado.', 'model');
 }
 
 const blobToB64 = (blob) => new Promise((res, rej) => {
@@ -456,7 +484,7 @@ const blobToB64 = (blob) => new Promise((res, rej) => {
   fr.readAsDataURL(blob);
 });
 
-async function apiPlan(a) {
+async function apiPlan(a, notify) {
   const data = await blobToB64(a.before);
   const body = {
     contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/jpeg', data } }, { text: planPromptApi(a) }] }],
@@ -474,7 +502,7 @@ async function apiPlan(a) {
       },
     },
   };
-  const j = await withModels(settings.textModels, (m) => gemini(`models/${m}:generateContent`, { body }));
+  const j = await withModels(settings.textModels, (m) => gemini(`models/${m}:generateContent`, { body, notify }), notify);
   if (j.promptFeedback?.blockReason) throw new ApiError('O Gemini recusou analisar esta foto.', 'blocked');
   const text = j.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
   let out;
@@ -491,13 +519,13 @@ async function apiPlan(a) {
   return { diagnosis: String(out.diagnosis || '').trim(), tip: String(out.tip || '').trim(), tasks };
 }
 
-async function apiImage(a) {
+async function apiImage(a, notify) {
   const data = await blobToB64(a.before);
   const body = {
     contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/jpeg', data } }, { text: imageEditPrompt(a) }] }],
     generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
   };
-  const j = await withModels(settings.imageModels, (m) => gemini(`models/${m}:generateContent`, { body }));
+  const j = await withModels(settings.imageModels, (m) => gemini(`models/${m}:generateContent`, { body, notify }), notify);
   const part = j.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
   if (!part) throw new ApiError('O Gemini não devolveu imagem desta vez.', 'noimage');
   const raw = await (await fetch(`data:${part.inlineData.mimeType || 'image/png'};base64,${part.inlineData.data}`)).blob();
@@ -518,28 +546,34 @@ async function runAuto(id, { plan = true, image = true } = {}) {
     let rec = await db.get(id);
     if (!rec) return;
     if (plan) {
-      jobs.set(id, { stage: 'plan', t0: Date.now() });
+      const job = { stage: 'plan', t0: Date.now(), note: '' };
+      jobs.set(id, job);
       refreshIfOn(id);
       try {
-        rec = await patch({ ...(await apiPlan(rec)), planError: null, sentPlan: true });
+        rec = await patch({ ...(await apiPlan(rec, (n) => (job.note = n))), planError: null, planErrorDetail: null, sentPlan: true });
         fx.ok();
       } catch (e) {
-        await patch({ planError: e.message });
+        await patch({ planError: e.message, planErrorDetail: e.detail || null });
         fx.del();
         return;
       }
     }
     if (image && rec && !rec.after) {
-      jobs.set(id, { stage: 'image', t0: Date.now() });
+      const job = { stage: 'image', t0: Date.now(), note: '' };
+      jobs.set(id, job);
       refreshIfOn(id);
       try {
-        const blob = await apiImage(rec);
-        await patch({ after: blob, imageError: null });
+        const blob = await apiImage(rec, (n) => {
+          job.note = n;
+          const el = document.querySelector('.gen-overlay .led');
+          if (el) el.textContent = n.toUpperCase();
+        });
+        await patch({ after: blob, imageError: null, imageErrorDetail: null });
         renderDetail.demoed?.delete(id);
         fx.done();
         toast('Prévia pronta! Arraste a linha para comparar.', { ms: 4500 });
       } catch (e) {
-        await patch({ imageError: e.message });
+        await patch({ imageError: e.message, imageErrorDetail: e.detail || null });
       }
     }
   } finally {
@@ -1061,7 +1095,8 @@ async function renderDetail(id) {
 
   // Sem plano, modo automático
   const autoSetup = `
-    ${a.planError ? `<p class="warn">${ic('alert')}<span>${esc(a.planError)}</span></p>` : '<p class="muted-p">Esta foto ainda não foi analisada.</p>'}
+    ${a.planError ? `<p class="warn">${ic('alert')}<span>${esc(a.planError)} Tentei de novo e com outros modelos, sem sucesso. Aguarde um pouco e tente outra vez, ou faça pelo app do Gemini.</span></p>
+      ${a.planErrorDetail ? `<details class="prompt"><summary>Detalhes técnicos</summary><pre>${esc(a.planErrorDetail)}</pre></details>` : ''}` : '<p class="muted-p">Esta foto ainda não foi analisada.</p>'}
     <div class="actions"><button class="btn primary" data-act="auto-plan">${ic('bolt')} ${a.planError ? 'Tentar de novo' : 'Analisar agora'}</button>
       <button class="btn" data-act="go-manual">${ic('send')} Fazer pelo app Gemini</button></div>`;
 
@@ -1073,7 +1108,7 @@ async function renderDetail(id) {
       <div class="now"><span class="label">Modo automático</span><h2 class="now-task">Analisando o ambiente…</h2></div>
       <ul class="proc-steps">
         <li class="ok">${ic('check')} Foto enviada ao Gemini</li>
-        <li class="run"><span class="dot busy"></span> Lendo o ambiente e montando o programa</li>
+        <li class="run"><span class="dot busy"></span> <span id="procNote">Lendo o ambiente e montando o programa</span></li>
         <li><span class="dot"></span> Gerar a prévia do depois</li>
       </ul>
     </section>`;
@@ -1083,7 +1118,8 @@ async function renderDetail(id) {
     <div class="tool" id="stage3">
       <h3>${a.after ? 'Imagem do depois' : 'Ver como vai ficar'}</h3>
       ${a.imageError
-        ? `<p class="warn">${ic('alert')}<span>A chave gratuita não gerou a imagem: ${esc(a.imageError)} Faça pelo app do Gemini, em um passo só.</span></p>`
+        ? `<p class="warn">${ic('alert')}<span>A chave gratuita não gerou a imagem: ${esc(a.imageError)} Faça pelo app do Gemini, em um passo só.</span></p>
+           ${a.imageErrorDetail ? `<details class="prompt"><summary>Detalhes técnicos</summary><pre>${esc(a.imageErrorDetail)}</pre></details>` : ''}`
         : `<p>${hasKey() ? 'Gere a imagem aqui mesmo ou pelo app do Gemini.' : 'Envie a foto ao Gemini, salve a imagem gerada e escolha-a aqui.'}</p>`}
       <div class="actions">
         ${hasKey() ? `<button class="btn ${a.imageError || a.after ? '' : 'primary'}" data-act="gen-image" ${busy}>${ic('bolt')} ${a.after ? 'Gerar outra' : 'Gerar automaticamente'}</button>` : ''}
@@ -1178,6 +1214,7 @@ async function renderDetail(id) {
       const el = $('#elapsed');
       if (!el || !jobs.has(a.id)) return clearInterval(iv);
       el.textContent = pad(Math.floor((Date.now() - job.t0) / 1000));
+      if (job.note && $('#procNote')) $('#procNote').textContent = job.note;
     };
     const iv = setInterval(tickElapsed, 500);
     tickElapsed();
