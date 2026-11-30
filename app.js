@@ -423,21 +423,32 @@ class ApiError extends Error {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function geminiOnce(path, { body, method = 'POST', key = settings.key } = {}) {
+async function geminiOnce(path, { body, method = 'POST', key = settings.key, timeout = 45000, job } = {}) {
+  if (job?.cancelled) throw new ApiError('Cancelado.', 'cancel');
+  const ctrl = new AbortController();
+  if (job) job.ctrl = ctrl;
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, timeout);
   let r;
   try {
     r = await fetch(`${API}/${path}`, {
       method,
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
       body: body ? JSON.stringify(body) : undefined,
+      signal: ctrl.signal,
     });
   } catch {
+    if (job?.cancelled) throw new ApiError('Cancelado.', 'cancel');
+    if (timedOut) throw new ApiError(`O Gemini não respondeu em ${Math.round(timeout / 1000)} segundos.`, 'timeout');
     throw new ApiError('Sem conexão com o Gemini. Confira a internet.', 'network');
+  } finally {
+    clearTimeout(timer);
   }
   const j = await r.json().catch(() => ({}));
   if (r.ok) return j;
   const raw = j.error?.message || '';
   const fail = (msg, kind) => { const e = new ApiError(msg, kind, r.status); e.raw = raw; throw e; };
+  if (r.status === 400 && /thinking/i.test(raw)) fail('Este modelo não aceita a configuração de raciocínio.', 'thinking');
   if (r.status === 400 && /api.?key/i.test(raw)) fail('Chave inválida. Confira nas configurações.', 'key');
   if (r.status === 401 || r.status === 403) fail('A chave não tem permissão para isso.', 'key');
   if (r.status === 404) fail('Modelo não disponível para esta chave.', 'model');
@@ -451,10 +462,15 @@ async function gemini(path, opts = {}) {
   const waits = [2000, 5000];
   for (let i = 0; ; i++) {
     try { return await geminiOnce(path, opts); } catch (e) {
+      if (e.kind === 'thinking' && opts.body?.generationConfig?.thinkingConfig) {
+        delete opts.body.generationConfig.thinkingConfig;
+        i--; continue;
+      }
       const retry = (e.kind === 'busy' && i < waits.length) || (e.kind === 'quota' && i < 1);
       if (!retry) throw e;
       opts.notify?.(`Gemini ocupado, tentando de novo (${i + 2}/${waits.length + 1})…`);
       await sleep(e.kind === 'quota' ? 8000 : waits[i]);
+      if (opts.job?.cancelled) throw new ApiError('Cancelado.', 'cancel');
     }
   }
 }
@@ -468,7 +484,7 @@ async function withModels(models, fn, notify) {
       return await fn(m);
     } catch (e) {
       log.push(`${m} → ${e.status ? `HTTP ${e.status}` : e.kind}: ${(e.raw || e.message).slice(0, 180)}`);
-      if (!['model', 'busy', 'quota', 'noquota'].includes(e.kind) || i === models.length - 1) {
+      if (!['model', 'busy', 'quota', 'noquota', 'timeout'].includes(e.kind) || i === models.length - 1) {
         e.detail = log.join('\n');
         throw e;
       }
@@ -484,12 +500,13 @@ const blobToB64 = (blob) => new Promise((res, rej) => {
   fr.readAsDataURL(blob);
 });
 
-async function apiPlan(a, notify) {
+async function apiPlan(a, notify, job) {
   const data = await blobToB64(a.before);
   const body = {
     contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/jpeg', data } }, { text: planPromptApi(a) }] }],
     generationConfig: {
       temperature: 0.4,
+      thinkingConfig: { thinkingBudget: 0 },
       responseMimeType: 'application/json',
       responseSchema: {
         type: 'OBJECT',
@@ -502,7 +519,7 @@ async function apiPlan(a, notify) {
       },
     },
   };
-  const j = await withModels(settings.textModels, (m) => gemini(`models/${m}:generateContent`, { body, notify }), notify);
+  const j = await withModels(settings.textModels, (m) => gemini(`models/${m}:generateContent`, { body: structuredClone(body), notify, job, timeout: 45000 }), notify);
   if (j.promptFeedback?.blockReason) throw new ApiError('O Gemini recusou analisar esta foto.', 'blocked');
   const text = j.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
   let out;
@@ -519,13 +536,13 @@ async function apiPlan(a, notify) {
   return { diagnosis: String(out.diagnosis || '').trim(), tip: String(out.tip || '').trim(), tasks };
 }
 
-async function apiImage(a, notify) {
+async function apiImage(a, notify, job) {
   const data = await blobToB64(a.before);
   const body = {
     contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/jpeg', data } }, { text: imageEditPrompt(a) }] }],
     generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
   };
-  const j = await withModels(settings.imageModels, (m) => gemini(`models/${m}:generateContent`, { body, notify }), notify);
+  const j = await withModels(settings.imageModels, (m) => gemini(`models/${m}:generateContent`, { body, notify, job, timeout: 90000 }), notify);
   const part = j.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
   if (!part) throw new ApiError('O Gemini não devolveu imagem desta vez.', 'noimage');
   const raw = await (await fetch(`data:${part.inlineData.mimeType || 'image/png'};base64,${part.inlineData.data}`)).blob();
@@ -550,9 +567,10 @@ async function runAuto(id, { plan = true, image = true } = {}) {
       jobs.set(id, job);
       refreshIfOn(id);
       try {
-        rec = await patch({ ...(await apiPlan(rec, (n) => (job.note = n))), planError: null, planErrorDetail: null, sentPlan: true });
+        rec = await patch({ ...(await apiPlan(rec, (n) => (job.note = n), job)), planError: null, planErrorDetail: null, sentPlan: true });
         fx.ok();
       } catch (e) {
+        if (e.kind === 'cancel') { await patch({ planError: null }); toast('Análise cancelada.'); return; }
         await patch({ planError: e.message, planErrorDetail: e.detail || null });
         fx.del();
         return;
@@ -567,19 +585,27 @@ async function runAuto(id, { plan = true, image = true } = {}) {
           job.note = n;
           const el = document.querySelector('.gen-overlay .led');
           if (el) el.textContent = n.toUpperCase();
-        });
+        }, job);
         await patch({ after: blob, imageError: null, imageErrorDetail: null });
         renderDetail.demoed?.delete(id);
         fx.done();
         toast('Prévia pronta! Arraste a linha para comparar.', { ms: 4500 });
       } catch (e) {
-        await patch({ imageError: e.message, imageErrorDetail: e.detail || null });
+        if (e.kind === 'cancel') toast('Geração da imagem cancelada.');
+        else await patch({ imageError: e.message, imageErrorDetail: e.detail || null });
       }
     }
   } finally {
     jobs.delete(id);
     refreshIfOn(id);
   }
+}
+
+function cancelJob(id) {
+  const job = jobs.get(id);
+  if (!job) return;
+  job.cancelled = true;
+  job.ctrl?.abort();
 }
 
 /* Envia foto + pedido para o app do Gemini (compartilhar, ou copiar e abrir) */
@@ -1063,7 +1089,7 @@ async function renderDetail(id) {
          <input type="range" min="0" max="100" value="50" step="0.1" aria-label="Comparar antes e depois">
        </div>`
     : `<div class="viewer reveal ${job ? 'working' : ''}"><img src="${blobUrl(a.before)}" alt="Foto do cômodo"><span class="badge">ANTES</span>
-         ${job?.stage === 'image' ? `<div class="gen-overlay"><span class="dot busy"></span><span class="led small">GERANDO A PRÉVIA DO DEPOIS…</span></div>` : ''}
+         ${job?.stage === 'image' ? `<div class="gen-overlay"><span class="dot busy"></span><span class="led small">GERANDO A PRÉVIA DO DEPOIS…</span><button class="ov-cancel" data-act="cancel-job" aria-label="Cancelar geração da imagem">${ic('back')} Cancelar</button></div>` : ''}
          ${hasPlan && !job ? `<button class="btn primary cta" data-act="${hasKey() && !a.imageError ? 'gen-image' : 'goto-preview'}">${ic('spark')} Ver como vai ficar</button>` : ''}</div>`;
 
   /* Assistente Gemini */
@@ -1111,6 +1137,8 @@ async function renderDetail(id) {
         <li class="run"><span class="dot busy"></span> <span id="procNote">Lendo o ambiente e montando o programa</span></li>
         <li><span class="dot"></span> Gerar a prévia do depois</li>
       </ul>
+      <p class="hint slow" id="slowHint" hidden>Está demorando? O Gemini gratuito às vezes fica congestionado. Você pode cancelar e fazer pelo app do Gemini.</p>
+      <div class="row" style="margin-top:14px"><button class="btn" data-act="cancel-job">${ic('back')} Cancelar</button></div>
     </section>`;
 
   // Com plano: ferramentas
@@ -1215,6 +1243,7 @@ async function renderDetail(id) {
       if (!el || !jobs.has(a.id)) return clearInterval(iv);
       el.textContent = pad(Math.floor((Date.now() - job.t0) / 1000));
       if (job.note && $('#procNote')) $('#procNote').textContent = job.note;
+      if (Date.now() - job.t0 > 25000 && $('#slowHint')) $('#slowHint').hidden = false;
     };
     const iv = setInterval(tickElapsed, 500);
     tickElapsed();
@@ -1405,6 +1434,11 @@ async function renderDetail(id) {
         fx.start();
         await save({ manual: false, planError: null });
         runAuto(a.id, { plan: true, image: !a.after });
+        return;
+      }
+      case 'cancel-job': {
+        cancelJob(a.id);
+        fx.tap();
         return;
       }
       case 'go-manual': {

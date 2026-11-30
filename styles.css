@@ -700,3 +700,9 @@ details.gem-box[open] > summary { margin-bottom: 16px; }
 .stage .desc { color: var(--muted); font-size: .88rem; margin-top: 4px; }
 .mini-steps { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 4px; }
 .mini-steps b { color: var(--text); }
+.hint.slow { margin-top: 14px; color: var(--amber); }
+.ov-cancel {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 4px; padding: 6px 10px; min-height: 36px;
+  border-radius: var(--r-sm); border: 1px solid rgba(255, 255, 255, .25); background: transparent; color: #fff; cursor: pointer; font-size: .8rem;
+}
+.ov-cancel svg.i { width: 16px; height: 16px; }
