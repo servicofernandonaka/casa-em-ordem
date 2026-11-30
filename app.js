@@ -26,8 +26,7 @@ const styleOf = (id) => STYLES.find((s) => s[0] === id) || STYLES[0];
    ========================================================= */
 
 function planPrompt(a) {
-  const [, , room] = roomOf(a.room);
-  const notes = a.notes?.trim() ? `\nObservações minhas: ${a.notes.trim()}` : '';
+  const { room, notes } = promptCtx(a);
   return `Você é um organizador profissional de casas. Analise a foto anexa.
 Ambiente: ${room}. Tempo que tenho para arrumar: ${a.time}. Estilo que quero: ${styleOf(a.style)[2]}.${notes}
 
@@ -41,12 +40,54 @@ TAREFAS:
 DICA PARA MANTER: (1 frase)`;
 }
 
-function imagePrompt(a) {
+const promptCtx = (a) => {
   const [, , room] = roomOf(a.room);
-  return `Agora edite a foto que enviei mostrando este mesmo ambiente (${room.toLowerCase()}) depois de arrumado, seguindo o plano acima, num estilo ${styleOf(a.style)[2]}.
-Mantenha exatamente o mesmo ângulo da câmera, a mesma iluminação, paredes, piso, janelas e móveis grandes nos mesmos lugares.
+  const notes = a.notes?.trim() ? `\nObservações minhas: ${a.notes.trim()}` : '';
+  return { room, style: styleOf(a.style)[2], notes };
+};
+const KEEP_RULES = `Mantenha exatamente o mesmo ângulo da câmera, a mesma iluminação, paredes, piso, janelas e móveis grandes nos mesmos lugares.
 Apenas recolha, guarde, alinhe e organize os objetos que já existem. Não adicione móveis novos nem decoração que não exista.
 O resultado deve parecer uma foto real tirada do mesmo lugar.`;
+
+// Modo automático: resposta em JSON
+function planPromptApi(a) {
+  const { room, style, notes } = promptCtx(a);
+  return `Você é um organizador profissional de casas. Analise a foto anexa.
+Ambiente: ${room}. Tempo que tenho para arrumar: ${a.time}. Estilo que quero: ${style}.${notes}
+
+Responda em português do Brasil.
+- diagnosis: 2 ou 3 frases sobre o que mais causa a bagunça.
+- tasks: de 5 a 12 etapas na melhor ordem (primeiro lixo e o que não pertence ao ambiente, depois superfícies, depois guardar e organizar, por último limpar). Cada "text" é curto e concreto, começando com um verbo. "min" é o tempo estimado em minutos. A soma deve caber em ${a.time}.
+- tip: 1 frase para manter o ambiente arrumado.`;
+}
+
+// Uma ida só ao app do Gemini: imagem + plano na mesma resposta
+function combinedPrompt(a) {
+  const { room, style, notes } = promptCtx(a);
+  return `Você é um organizador profissional de casas. Analise a foto anexa.
+Ambiente: ${room}. Tempo que tenho para arrumar: ${a.time}. Estilo que quero: ${style}.${notes}
+
+Faça DUAS coisas nesta mesma resposta:
+
+1) PRIMEIRO, gere uma imagem editando a foto: o mesmo ambiente depois de arrumado.
+${KEEP_RULES}
+
+2) DEPOIS da imagem, escreva o plano em português, EXATAMENTE neste formato, sem tabelas:
+
+DIAGNÓSTICO: (2 ou 3 frases sobre o que mais causa a bagunça)
+TAREFAS:
+1. [10 min] tarefa curta e concreta, começando com um verbo
+2. [5 min] ...
+(de 5 a 12 tarefas, na melhor ordem: primeiro lixo e o que não pertence ao ambiente, depois superfícies, depois guardar e organizar, por último limpar. Some no máximo ${a.time}.)
+DICA PARA MANTER: (1 frase)`;
+}
+
+// Só a imagem (API ou nova conversa no app): pedido completo, com a foto
+function imageEditPrompt(a) {
+  const { room, style } = promptCtx(a);
+  const plan = a.tasks?.length ? `\nSiga este plano de arrumação:\n${a.tasks.map((t) => `- ${t.text}`).join('\n')}\n` : '';
+  return `Edite esta foto (${room.toLowerCase()}) mostrando o mesmo ambiente depois de arrumado, num estilo ${style}.${plan}
+${KEEP_RULES}`;
 }
 
 /* =========================================================
@@ -164,6 +205,10 @@ const ICONS = {
   square: '<rect x="5" y="5" width="14" height="14" rx="2"/>',
   heart: '<path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l1 1L12 21l7.8-7.6 1-1a5.5 5.5 0 0 0 0-7.8z"/>',
   chevron: '<path d="m9 18 6-6-6-6"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+  eye: '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>',
+  alert: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0zM12 9v4M12 17h.01"/>',
+  bolt: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
 };
 const ic = (n) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n]}</svg>`;
 
@@ -344,6 +389,185 @@ function fallbackCopy(text) {
 }
 
 /* =========================================================
+   Modo automático: API do Gemini com chave gratuita
+   ========================================================= */
+
+const DEFAULT_MODELS = { text: 'gemini-flash-latest, gemini-2.5-flash', image: 'gemini-2.5-flash-image' };
+const settings = (() => {
+  const K = 'ceo-settings';
+  let s = {};
+  try { s = JSON.parse(localStorage.getItem(K) || '{}'); } catch { /* sem armazenamento */ }
+  const persist = () => { try { localStorage.setItem(K, JSON.stringify(s)); } catch { /* ok */ } };
+  const list = (v) => v.split(',').map((x) => x.trim()).filter(Boolean);
+  return {
+    get key() { return s.key || ''; },
+    set key(v) { s.key = String(v || '').trim(); persist(); },
+    get raw() { return { textModel: s.textModel || DEFAULT_MODELS.text, imageModel: s.imageModel || DEFAULT_MODELS.image }; },
+    get textModels() { return list(this.raw.textModel); },
+    get imageModels() { return list(this.raw.imageModel); },
+    setModels(t, i) { s.textModel = t.trim() || undefined; s.imageModel = i.trim() || undefined; persist(); },
+  };
+})();
+const hasKey = () => !!settings.key;
+
+const API = 'https://generativelanguage.googleapis.com/v1beta';
+class ApiError extends Error {
+  constructor(msg, kind, status) { super(msg); this.kind = kind; this.status = status; }
+}
+
+async function gemini(path, { body, method = 'POST', key = settings.key } = {}) {
+  let r;
+  try {
+    r = await fetch(`${API}/${path}`, {
+      method,
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new ApiError('Sem conexão com o Gemini. Confira a internet.', 'network');
+  }
+  const j = await r.json().catch(() => ({}));
+  if (r.ok) return j;
+  const raw = j.error?.message || '';
+  if (r.status === 400 && /api.?key/i.test(raw)) throw new ApiError('Chave inválida. Confira nas configurações.', 'key', 400);
+  if (r.status === 401 || r.status === 403) throw new ApiError('A chave não tem permissão para isso.', 'key', r.status);
+  if (r.status === 404) throw new ApiError('Modelo não disponível para esta chave.', 'model', 404);
+  if (r.status === 429) throw new ApiError('A cota gratuita acabou ou não inclui este recurso.', 'quota', 429);
+  if (r.status >= 500) throw new ApiError('O Gemini está sobrecarregado agora. Tente de novo em instantes.', 'busy', r.status);
+  throw new ApiError(raw || `Erro ${r.status} no Gemini.`, 'other', r.status);
+}
+
+// Tenta os modelos na ordem; só passa para o próximo se o modelo não existir.
+async function withModels(models, fn) {
+  let last;
+  for (const m of models) {
+    try { return await fn(m); } catch (e) { last = e; if (e.kind !== 'model') throw e; }
+  }
+  throw last || new ApiError('Nenhum modelo configurado.', 'model');
+}
+
+const blobToB64 = (blob) => new Promise((res, rej) => {
+  const fr = new FileReader();
+  fr.onload = () => res(String(fr.result).split(',')[1]);
+  fr.onerror = () => rej(fr.error);
+  fr.readAsDataURL(blob);
+});
+
+async function apiPlan(a) {
+  const data = await blobToB64(a.before);
+  const body = {
+    contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/jpeg', data } }, { text: planPromptApi(a) }] }],
+    generationConfig: {
+      temperature: 0.4,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: 'OBJECT',
+        properties: {
+          diagnosis: { type: 'STRING' },
+          tasks: { type: 'ARRAY', items: { type: 'OBJECT', properties: { text: { type: 'STRING' }, min: { type: 'INTEGER' } }, required: ['text', 'min'] } },
+          tip: { type: 'STRING' },
+        },
+        required: ['diagnosis', 'tasks', 'tip'],
+      },
+    },
+  };
+  const j = await withModels(settings.textModels, (m) => gemini(`models/${m}:generateContent`, { body }));
+  if (j.promptFeedback?.blockReason) throw new ApiError('O Gemini recusou analisar esta foto.', 'blocked');
+  const text = j.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+  let out;
+  try { out = JSON.parse(text); } catch {
+    const p = parsePlan(text);
+    if (p.tasks.length) return p;
+    throw new ApiError('Resposta inesperada do Gemini. Tente de novo.', 'other');
+  }
+  const tasks = (out.tasks || []).filter((t) => t?.text).map((t) => ({
+    id: uid(), text: String(t.text).trim(), done: false,
+    min: Number.isFinite(+t.min) && +t.min > 0 ? Math.round(+t.min) : null,
+  }));
+  if (!tasks.length) throw new ApiError('O Gemini não devolveu etapas. Tente de novo.', 'other');
+  return { diagnosis: String(out.diagnosis || '').trim(), tip: String(out.tip || '').trim(), tasks };
+}
+
+async function apiImage(a) {
+  const data = await blobToB64(a.before);
+  const body = {
+    contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/jpeg', data } }, { text: imageEditPrompt(a) }] }],
+    generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
+  };
+  const j = await withModels(settings.imageModels, (m) => gemini(`models/${m}:generateContent`, { body }));
+  const part = j.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+  if (!part) throw new ApiError('O Gemini não devolveu imagem desta vez.', 'noimage');
+  const raw = await (await fetch(`data:${part.inlineData.mimeType || 'image/png'};base64,${part.inlineData.data}`)).blob();
+  return (await compress(raw)).blob;
+}
+
+/* Fila de trabalhos em segundo plano: { stage: 'plan' | 'image', t0 } por ciclo */
+const jobs = new Map();
+function refreshIfOn(id) {
+  if (location.hash !== `#a/${id}`) return;
+  const y = scrollY;
+  render().then(() => scrollTo(0, y));
+}
+async function runAuto(id, { plan = true, image = true } = {}) {
+  if (jobs.has(id) || !hasKey()) return;
+  const patch = async (p) => { const r = await db.get(id); if (!r) return null; Object.assign(r, p); await db.put(r); return r; };
+  try {
+    let rec = await db.get(id);
+    if (!rec) return;
+    if (plan) {
+      jobs.set(id, { stage: 'plan', t0: Date.now() });
+      refreshIfOn(id);
+      try {
+        rec = await patch({ ...(await apiPlan(rec)), planError: null, sentPlan: true });
+        fx.ok();
+      } catch (e) {
+        await patch({ planError: e.message });
+        fx.del();
+        return;
+      }
+    }
+    if (image && rec && !rec.after) {
+      jobs.set(id, { stage: 'image', t0: Date.now() });
+      refreshIfOn(id);
+      try {
+        const blob = await apiImage(rec);
+        await patch({ after: blob, imageError: null });
+        renderDetail.demoed?.delete(id);
+        fx.done();
+        toast('Prévia pronta! Arraste a linha para comparar.', { ms: 4500 });
+      } catch (e) {
+        await patch({ imageError: e.message });
+      }
+    }
+  } finally {
+    jobs.delete(id);
+    refreshIfOn(id);
+  }
+}
+
+/* Envia foto + pedido para o app do Gemini (compartilhar, ou copiar e abrir) */
+async function shareToGemini(blob, name, text) {
+  copyText(text); // sem await: o compartilhamento precisa acontecer logo após o toque
+  const file = new File([blob], name, { type: 'image/jpeg' });
+  if (navigator.canShare?.({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], text });
+      toast('Escolha o Gemini. Se o pedido não aparecer, toque no campo e cole.', { ms: 6000 });
+      return 'shared';
+    } catch (err) {
+      if (err.name === 'AbortError') return 'abort';
+    }
+  }
+  const link = document.createElement('a');
+  const u = URL.createObjectURL(file);
+  link.href = u; link.download = name; link.click();
+  setTimeout(() => URL.revokeObjectURL(u), 4000);
+  window.open(GEMINI_URL, '_blank');
+  toast('Pedido copiado e foto salva. No Gemini, anexe a foto e cole o pedido.', { ms: 7000 });
+  return 'fallback';
+}
+
+/* =========================================================
    Navegação
    ========================================================= */
 
@@ -355,6 +579,7 @@ async function render() {
   const hash = location.hash.slice(1);
   try {
     if (hash === 'nova') renderNew();
+    else if (hash === 'config') renderConfig();
     else if (hash.startsWith('a/')) await renderDetail(hash.slice(2));
     else await renderHome();
     $$('.reveal', app).forEach((el, i) => el.style.setProperty('--d', i));
@@ -393,7 +618,7 @@ async function renderHome() {
     const [, emo, rname] = roomOf(resume.room);
     const n = resume.tasks.length, d = resume.tasks.filter((t) => t.done).length;
     const next = resume.tasks.find((t) => !t.done);
-    const sub = n ? `Etapa ${d + 1} de ${n} · ${next.text}` : 'Falta consultar o Gemini';
+    const sub = jobs.has(resume.id) ? 'Analisando a foto…' : n ? `Etapa ${d + 1} de ${n} · ${next.text}` : 'Falta consultar o Gemini';
     continueCard = `<a class="panel continue reveal" href="#a/${resume.id}">
       <img src="${blobUrl(resume.before)}" alt="">
       <div><span class="label">Continuar</span><strong><span aria-hidden="true">${emo}</span> ${esc(rname)}</strong><small>${esc(sub)}</small></div>
@@ -403,8 +628,8 @@ async function renderHome() {
   const cards = items.map((a) => {
     const [, icon, name] = roomOf(a.room);
     const n = a.tasks.length, d = a.tasks.filter((t) => t.done).length;
-    const state = !n ? 'novo' : d === n ? 'ok' : 'ativo';
-    const label = { novo: 'AGUARDANDO GEMINI', ativo: 'EM ANDAMENTO', ok: 'CONCLUÍDO' }[state];
+    const state = jobs.has(a.id) ? 'novo' : !n ? 'novo' : d === n ? 'ok' : 'ativo';
+    const label = jobs.has(a.id) ? 'ANALISANDO…' : { novo: hasKey() ? 'AGUARDANDO ANÁLISE' : 'AGUARDANDO GEMINI', ativo: 'EM ANDAMENTO', ok: 'CONCLUÍDO' }[state];
     const p = n ? d / n : 0;
     return `<a class="cycle-card" href="#a/${a.id}">
       <div class="cc-img"><img src="${blobUrl(a.after || a.before)}" alt="" loading="lazy"><span class="cc-status s-${state}">${label}</span></div>
@@ -425,7 +650,7 @@ async function renderHome() {
   app.innerHTML = `
     <header class="statusbar reveal">
       <a class="logo" href="#"><img src="icons/icon-192.png" alt=""><span>CASA<b>EM ORDEM</b></span></a>
-      <div class="sb-right"><span class="led small" data-clock>${clockText()}</span>${soundBtn()}</div>
+      <div class="sb-right"><span class="led small" data-clock>${clockText()}</span>${soundBtn()}<a class="icon-btn" href="#config" aria-label="Configurações">${ic('gear')}</a></div>
     </header>
     <section class="hero reveal ${resume ? 'compact' : ''}">
       <div class="dial" id="homeDial">${ring(0)}
@@ -438,6 +663,7 @@ async function renderHome() {
       </div>
     </section>
     ${continueCard}
+    ${hasKey() ? '' : `<a class="panel auto-banner reveal" href="#config"><span class="bolt">${ic('bolt')}</span><div><strong>Ative o modo automático</strong><small>O plano sai em segundos, sem abrir o Gemini. Grátis.</small></div>${ic('chevron')}</a>`}
     <a class="btn ${resume ? '' : 'primary glow'} xl reveal" href="#nova">${ic('power')} Iniciar novo ciclo</a>
     ${items.length
       ? `<div class="sec-head reveal"><h2>Seus ciclos</h2><span class="chip-led">${((n) => `${n} ${n === 1 ? 'ATIVO' : 'ATIVOS'}`)(items.filter((a) => a.tasks.some((t) => !t.done)).length)}</span></div>
@@ -627,6 +853,7 @@ function renderNew() {
     };
     await db.put(a);
     navigator.storage?.persist?.();
+    if (hasKey()) runAuto(a.id);
     fx.start();
     startBtn.classList.add('launch');
     setTimeout(() => (location.hash = `a/${a.id}`), reduceMotion ? 0 : 450);
@@ -650,6 +877,105 @@ function renderNew() {
   startBtn.addEventListener('pointercancel', cancelHold);
   startBtn.addEventListener('click', (e) => { if (e.detail === 0) launch(); }); // teclado / leitor de tela
   startBtn.addEventListener('contextmenu', (e) => e.preventDefault());
+}
+
+/* =========================================================
+   Tela: Configurações
+   ========================================================= */
+
+function renderConfig() {
+  const m = settings.raw;
+  app.innerHTML = `
+    <header class="topbar reveal">
+      <a class="icon-btn" href="#" aria-label="Voltar">${ic('back')}</a>
+      <h1><span>Configurações<span class="sub">MODO AUTOMÁTICO</span></span></h1>
+      ${soundBtn()}
+    </header>
+
+    <section class="panel reveal">
+      <div class="panel-head"><span class="label">Chave do Gemini</span>
+        <span class="chip-led ${hasKey() ? '' : 'off'}">${hasKey() ? 'ATIVO' : 'DESLIGADO'}</span></div>
+      <p>Com uma chave gratuita do Google, o app analisa a foto sozinho: o programa aparece em segundos, sem abrir o Gemini.</p>
+      <ol class="howto">
+        <li>Abra <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> e entre com sua conta Google.</li>
+        <li>Toque em <b>Create API key</b>. Não precisa de cartão.</li>
+        <li>Copie a chave e cole aqui embaixo.</li>
+      </ol>
+      <div class="key-field">
+        <input id="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Cole a chave aqui" value="${esc(settings.key)}" aria-label="Chave do Gemini">
+        <button class="icon-btn" data-act="eye" aria-label="Mostrar ou esconder a chave">${ic('eye')}</button>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn" data-act="paste-key">${ic('paste')} Colar</button>
+        <button class="btn primary" data-act="save-key">${ic('check')} Testar e salvar</button>
+      </div>
+      ${hasKey() ? `<button class="btn ghost danger block" data-act="remove-key" style="margin-top:8px">${ic('trash')} Remover chave deste aparelho</button>` : ''}
+    </section>
+
+    <section class="panel reveal">
+      <span class="label">Bom saber</span>
+      <ul class="facts">
+        <li>A chave fica salva só neste aparelho. Cada pessoa da família cola a sua, ou a mesma, dividindo a cota diária gratuita.</li>
+        <li>No plano gratuito, o Google pode usar o que é enviado (as fotos) para melhorar os produtos dele.</li>
+        <li>Se a chave gratuita não gerar a imagem do depois, o app oferece fazer pelo app do Gemini, em um passo só.</li>
+      </ul>
+    </section>
+
+    <details class="panel notes reveal">
+      <summary><span class="label">Avançado</span></summary>
+      <label class="fld">Modelo de texto<input id="mText" value="${esc(m.textModel)}" autocapitalize="off" spellcheck="false"></label>
+      <label class="fld">Modelo de imagem<input id="mImage" value="${esc(m.imageModel)}" autocapitalize="off" spellcheck="false"></label>
+      <p class="hint" style="text-align:left;margin-top:8px">Separe alternativas por vírgula: o app tenta na ordem.</p>
+      <div class="row" style="margin-top:12px"><button class="btn" data-act="reset-models">Padrões</button><button class="btn" data-act="save-models">Salvar modelos</button></div>
+    </details>`;
+
+  const keyInput = $('#key');
+  app.onclick = async (e) => {
+    const btn = e.target.closest('[data-act]');
+    if (!btn) return;
+    switch (btn.dataset.act) {
+      case 'eye': keyInput.type = keyInput.type === 'password' ? 'text' : 'password'; return;
+      case 'paste-key':
+        try { keyInput.value = (await navigator.clipboard.readText()).trim(); fx.tap(); }
+        catch { keyInput.focus(); toast('Toque e segure no campo e escolha "Colar".'); }
+        return;
+      case 'save-key': {
+        const k = keyInput.value.trim();
+        if (!k) return toast('Cole a chave primeiro.');
+        btn.disabled = true;
+        btn.innerHTML = `<span class="dot busy"></span> Testando…`;
+        try {
+          await gemini('models?pageSize=1', { method: 'GET', key: k });
+          settings.key = k;
+          fx.done();
+          toast('Chave válida! Modo automático ativado.', { ms: 4000 });
+          render();
+        } catch (err) {
+          fx.del();
+          toast(err.kind === 'key' ? 'Chave inválida. Confira se copiou inteira.' : err.message, { ms: 5000 });
+          btn.disabled = false;
+          btn.innerHTML = `${ic('check')} Testar e salvar`;
+        }
+        return;
+      }
+      case 'remove-key':
+        if (!confirm('Remover a chave deste aparelho? O app volta a usar o app do Gemini.')) return;
+        settings.key = '';
+        fx.del();
+        render();
+        return;
+      case 'reset-models':
+        settings.setModels('', '');
+        toast('Modelos padrão restaurados.');
+        render();
+        return;
+      case 'save-models':
+        settings.setModels($('#mText').value, $('#mImage').value);
+        fx.ok();
+        toast('Modelos salvos.');
+        return;
+    }
+  };
 }
 
 /* =========================================================
@@ -686,6 +1012,8 @@ async function renderDetail(id) {
   const current = a.tasks.find((t) => !t.done);
   const curIdx = current ? a.tasks.indexOf(current) : -1;
   const timing = focusTimer && focusTimer.aid === a.id && current && focusTimer.tid === current.id;
+  const job = jobs.get(a.id);
+  const auto = hasKey() && !a.manual;
   if (focusTimer && !timing && focusTimer.aid === a.id) stopFocus();
 
   /* Visor da foto / antes e depois */
@@ -697,35 +1025,85 @@ async function renderDetail(id) {
          <span class="badge">ANTES</span><span class="badge r">DEPOIS</span>
          <input type="range" min="0" max="100" value="50" step="0.1" aria-label="Comparar antes e depois">
        </div>`
-    : `<div class="viewer reveal"><img src="${blobUrl(a.before)}" alt="Foto do cômodo"><span class="badge">ANTES</span>
-         ${hasPlan ? `<button class="btn primary cta" data-act="goto-preview">${ic('spark')} Ver como vai ficar</button>` : ''}</div>`;
+    : `<div class="viewer reveal ${job ? 'working' : ''}"><img src="${blobUrl(a.before)}" alt="Foto do cômodo"><span class="badge">ANTES</span>
+         ${job?.stage === 'image' ? `<div class="gen-overlay"><span class="dot busy"></span><span class="led small">GERANDO A PRÉVIA DO DEPOIS…</span></div>` : ''}
+         ${hasPlan && !job ? `<button class="btn primary cta" data-act="${hasKey() && !a.imageError ? 'gen-image' : 'goto-preview'}">${ic('spark')} Ver como vai ficar</button>` : ''}</div>`;
 
-  /* Linha do tempo com o Gemini */
-  const active = !a.sentPlan && !hasPlan ? 1 : !hasPlan ? 2 : !a.after ? 3 : 0;
-  const stage = (n, isDone, title, desc, actions, extra = '') => `
+  /* Assistente Gemini */
+  const pipeHead = `<div class="pipe-head"><span class="gem">${ic('spark')}</span><div><span class="label">Assistente</span><h2>Gemini</h2></div>
+    <span class="chip-led ${hasKey() ? '' : 'off'}" style="margin-left:auto">${hasKey() ? 'AUTOMÁTICO' : 'PELO APP'}</span></div>`;
+  const busy = job ? 'disabled' : '';
+
+  // Sem plano, modo app: uma ida só ao Gemini
+  const active = !a.sentPlan ? 1 : 2;
+  const stage = (n, isDone, title, desc, body) => `
     <div class="stage ${isDone ? 'done' : ''} ${active === n ? 'active' : ''}" id="stage${n}">
       <span class="node">${isDone ? ic('check') : n}</span>
-      <div><h3>${title}</h3><p>${desc}</p><div class="actions">${actions}</div>${extra}</div>
+      <div><h3>${title}</h3><p>${desc}</p>${body}</div>
     </div>`;
-  const stages = `
-    ${stage(1, a.sentPlan || hasPlan, 'Enviar ao Gemini',
-      'Abre o compartilhamento com a foto. O pedido já fica copiado: no Gemini, cole e envie.',
-      `<button class="btn primary" data-act="send-plan">${ic('send')} Enviar foto ao Gemini</button>`,
-      `<details class="prompt"><summary>Ver o pedido</summary><pre>${esc(planPrompt(a))}</pre></details>`)}
-    ${stage(2, hasPlan, 'Carregar o programa',
-      hasPlan ? `Programa com ${total} etapas carregado. Cole outra resposta para refazer.` : 'No Gemini, toque em "Copiar" embaixo da resposta e volte para cá.',
-      `<textarea id="answer" placeholder="Cole aqui a resposta do Gemini"></textarea>
-       <div class="row"><button class="btn" data-act="paste">${ic('paste')} Colar</button><button class="btn primary" data-act="parse">Carregar</button></div>`)}
-    ${stage(3, !!a.after, 'Ver como vai ficar',
-      'Na mesma conversa do Gemini, cole o segundo pedido. Salve a imagem gerada e escolha-a aqui.',
-      `<button class="btn primary" data-act="send-image">${ic('spark')} Copiar pedido e abrir o Gemini</button>
-       <label class="btn">${ic('image')} ${a.after ? 'Trocar' : 'Escolher'} imagem do depois<input class="sr-file" type="file" accept="image/*" id="afterFile"></label>`,
-      `<details class="prompt"><summary>Ver o pedido</summary><pre>${esc(imagePrompt(a))}</pre></details>`)}`;
-  const pipeHead = `<div class="pipe-head"><span class="gem">${ic('spark')}</span><div><span class="label">Assistente</span><h2>Gemini</h2></div></div>`;
+  const manualStages = `
+    ${stage(1, a.sentPlan, 'Enviar ao Gemini',
+      'Um pedido só: o Gemini devolve a imagem arrumada e o plano na mesma resposta. O pedido já vai copiado.',
+      `<div class="actions"><button class="btn primary" data-act="send-combined">${ic('send')} Enviar foto ao Gemini</button></div>
+       <details class="prompt"><summary>Ver o pedido</summary><pre>${esc(combinedPrompt(a))}</pre></details>`)}
+    ${stage(2, false, 'Trazer o resultado',
+      'No Gemini, segure a imagem e salve; depois toque em "Copiar" embaixo do texto. Volte aqui e carregue os dois de uma vez.',
+      `<div class="actions">
+         <textarea id="answer" placeholder="Cole aqui o texto do Gemini"></textarea>
+         <div class="row"><button class="btn" data-act="paste">${ic('paste')} Colar texto</button>
+           <label class="btn" id="resultPick">${ic('image')} <span>Imagem</span><input class="sr-file" type="file" accept="image/*" id="resultImg"></label></div>
+         <button class="btn primary" data-act="load-result">${ic('check')} Carregar resultado</button>
+       </div>`)}
+    ${hasKey() ? `<button class="btn ghost block" data-act="auto-plan" style="margin-top:8px">${ic('bolt')} Voltar ao modo automático</button>` : ''}`;
+
+  // Sem plano, modo automático
+  const autoSetup = `
+    ${a.planError ? `<p class="warn">${ic('alert')}<span>${esc(a.planError)}</span></p>` : '<p class="muted-p">Esta foto ainda não foi analisada.</p>'}
+    <div class="actions"><button class="btn primary" data-act="auto-plan">${ic('bolt')} ${a.planError ? 'Tentar de novo' : 'Analisar agora'}</button>
+      <button class="btn" data-act="go-manual">${ic('send')} Fazer pelo app Gemini</button></div>`;
+
+  // Processando
+  const processing = `
+    <section class="panel console processing reveal" id="console">
+      <div class="dial spin">${ring(0.3)}
+        <div class="dial-center"><div class="led big" id="elapsed">00</div><div class="unit">SEGUNDOS</div></div></div>
+      <div class="now"><span class="label">Modo automático</span><h2 class="now-task">Analisando o ambiente…</h2></div>
+      <ul class="proc-steps">
+        <li class="ok">${ic('check')} Foto enviada ao Gemini</li>
+        <li class="run"><span class="dot busy"></span> Lendo o ambiente e montando o programa</li>
+        <li><span class="dot"></span> Gerar a prévia do depois</li>
+      </ul>
+    </section>`;
+
+  // Com plano: ferramentas
+  const tools = `
+    <div class="tool" id="stage3">
+      <h3>${a.after ? 'Imagem do depois' : 'Ver como vai ficar'}</h3>
+      ${a.imageError
+        ? `<p class="warn">${ic('alert')}<span>A chave gratuita não gerou a imagem: ${esc(a.imageError)} Faça pelo app do Gemini, em um passo só.</span></p>`
+        : `<p>${hasKey() ? 'Gere a imagem aqui mesmo ou pelo app do Gemini.' : 'Envie a foto ao Gemini, salve a imagem gerada e escolha-a aqui.'}</p>`}
+      <div class="actions">
+        ${hasKey() ? `<button class="btn ${a.imageError || a.after ? '' : 'primary'}" data-act="gen-image" ${busy}>${ic('bolt')} ${a.after ? 'Gerar outra' : 'Gerar automaticamente'}</button>` : ''}
+        <button class="btn ${(!hasKey() || a.imageError) && !a.after ? 'primary' : ''}" data-act="send-image-app">${ic('send')} Gerar no app Gemini</button>
+        <label class="btn">${ic('image')} ${a.after ? 'Trocar' : 'Escolher'} imagem do depois<input class="sr-file" type="file" accept="image/*" id="afterFile"></label>
+      </div>
+      <details class="prompt"><summary>Ver o pedido</summary><pre>${esc(imageEditPrompt(a))}</pre></details>
+    </div>
+    <div class="tool">
+      <h3>Refazer o programa</h3>
+      <p>Troca as etapas atuais por um plano novo.</p>
+      <div class="actions">
+        ${hasKey() ? `<button class="btn" data-act="auto-plan" ${busy}>${ic('reset')} Analisar de novo</button>` : ''}
+        <textarea id="answer" placeholder="Ou cole aqui uma resposta do Gemini"></textarea>
+        <div class="row"><button class="btn" data-act="paste">${ic('paste')} Colar</button><button class="btn" data-act="parse">Carregar</button></div>
+      </div>
+    </div>`;
 
   /* Console do ciclo */
   let consoleHtml = '';
-  if (hasPlan && current) {
+  if (job?.stage === 'plan') {
+    consoleHtml = processing;
+  } else if (hasPlan && current) {
     const pct = done / total;
     consoleHtml = `
       <section class="panel console reveal ${timing ? 'timing' : ''}" id="console">
@@ -777,7 +1155,7 @@ async function renderDetail(id) {
         </li>`).join('')}
     </ol>
     <form class="add-task reveal" id="addTask"><input name="t" placeholder="Adicionar etapa" autocomplete="off" aria-label="Nova etapa"><button class="btn" aria-label="Adicionar">${ic('plus')}</button></form>
-    <details class="panel gem-box reveal" id="gemBox" style="margin-top:22px" ${a.after ? '' : 'open'}><summary>${pipeHead}</summary>${stages}</details>` : '';
+    <details class="panel gem-box reveal" id="gemBox" style="margin-top:22px" ${a.after || job ? '' : 'open'}><summary>${pipeHead}</summary>${tools}</details>` : '';
 
   app.innerHTML = `
     <header class="topbar reveal">
@@ -786,10 +1164,21 @@ async function renderDetail(id) {
       ${soundBtn()}
     </header>
     ${viewer}
-    ${hasPlan ? consoleHtml + program : `<section class="panel pipeline reveal">${pipeHead}${stages}</section>`}
+    ${job?.stage === 'plan' ? consoleHtml
+      : hasPlan ? consoleHtml + program
+      : `<section class="panel pipeline reveal">${pipeHead}${auto ? autoSetup : manualStages}</section>`}
     <div style="margin-top:30px;text-align:center"><button class="btn ghost danger" data-act="delete">${ic('trash')} Excluir ciclo</button></div>`;
 
-  if (hasPlan && current && !timing) requestAnimationFrame(() => setRing($('#cDial'), done / total));
+  if (hasPlan && current && !timing && job?.stage !== 'plan') requestAnimationFrame(() => setRing($('#cDial'), done / total));
+  if (job?.stage === 'plan') {
+    const tickElapsed = () => {
+      const el = $('#elapsed');
+      if (!el || !jobs.has(a.id)) return clearInterval(iv);
+      el.textContent = pad(Math.floor((Date.now() - job.t0) / 1000));
+    };
+    const iv = setInterval(tickElapsed, 500);
+    tickElapsed();
+  }
   if (timing) tickFocus();
 
   /* --- Comparador antes/depois --- */
@@ -821,7 +1210,9 @@ async function renderDetail(id) {
   /* --- Salvar e redesenhar --- */
   const save = async (patch) => {
     Object.assign(a, patch);
-    await db.put(a);
+    const fresh = (await db.get(a.id)) || a;
+    Object.assign(fresh, patch);
+    await db.put(fresh);
     const y = scrollY;
     await render();
     scrollTo(0, y);
@@ -923,6 +1314,7 @@ async function renderDetail(id) {
       case 'goto-preview': {
         const box = $('#gemBox');
         if (box) box.open = true;
+        renderDetail.picked = null;
         fx.tap();
         $('#stage3')?.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
         return;
@@ -951,30 +1343,51 @@ async function renderDetail(id) {
         fx.start();
         return save({ tasks: a.tasks });
       }
-      case 'send-plan': {
-        const text = planPrompt(a);
-        copyText(text); // sem await: o compartilhamento precisa acontecer logo após o toque
-        if (navigator.canShare?.({ files: [photoFile] })) {
-          try {
-            await navigator.share({ files: [photoFile], text });
-            toast('Escolha o Gemini. Se o pedido não aparecer, toque no campo e cole.', { ms: 6000 });
-            return save({ sentPlan: true });
-          } catch (err) {
-            if (err.name === 'AbortError') return;
-          }
-        }
-        const link = document.createElement('a');
-        link.href = blobUrl(a.before); link.download = photoFile.name; link.click();
-        window.open(GEMINI_URL, '_blank');
-        toast('Pedido copiado e foto salva. No Gemini, anexe a foto e cole o pedido.', { ms: 7000 });
-        a.sentPlan = true; await db.put(a);
+      case 'send-combined': {
+        const r = await shareToGemini(a.before, `${a.room}.jpg`, combinedPrompt(a));
+        if (r !== 'abort') await save({ sentPlan: true });
         return;
       }
-      case 'send-image': {
-        copyText(imagePrompt(a));
-        window.open(GEMINI_URL, '_blank');
-        toast('Pedido copiado! Cole na mesma conversa do Gemini.', { ms: 5000 });
-        a.sentImage = true; await db.put(a);
+      case 'send-image-app': {
+        await shareToGemini(a.before, `${a.room}.jpg`, imageEditPrompt(a));
+        return;
+      }
+      case 'gen-image': {
+        if (!hasKey()) return;
+        fx.start();
+        runAuto(a.id, { plan: false, image: true });
+        window.scrollTo({ top: 0, behavior: reduceMotion ? 'auto' : 'smooth' });
+        return;
+      }
+      case 'auto-plan': {
+        if (!hasKey()) return (location.hash = 'config');
+        stopFocus();
+        fx.start();
+        await save({ manual: false, planError: null });
+        runAuto(a.id, { plan: true, image: !a.after });
+        return;
+      }
+      case 'go-manual': {
+        fx.tap();
+        return save({ manual: true });
+      }
+      case 'load-result': {
+        const raw = $('#answer').value.trim();
+        const img = renderDetail.picked;
+        if (!raw && !img) return toast('Cole o texto e/ou escolha a imagem do Gemini.');
+        const patch = {};
+        if (raw) {
+          const plan = parsePlan(raw);
+          if (plan.tasks.length) Object.assign(patch, plan, { sentPlan: true });
+          else if (!img) return toast('Não encontrei etapas numeradas. Confira se copiou o texto inteiro.', { ms: 5000 });
+          else toast('Imagem salva, mas não encontrei etapas no texto.', { ms: 5000 });
+        }
+        if (img) { patch.after = img; renderDetail.demoed?.delete(a.id); }
+        renderDetail.picked = null;
+        fx.start();
+        await save(patch);
+        if (patch.tasks) toast(`Programa carregado: ${patch.tasks.length} etapas${img ? ' + imagem do depois' : ''}`);
+        window.scrollTo({ top: 0, behavior: reduceMotion ? 'auto' : 'smooth' });
         return;
       }
       case 'paste': {
@@ -1007,7 +1420,18 @@ async function renderDetail(id) {
     }
   };
 
+  renderDetail.picked = null;
   app.onchange = async (e) => {
+    if (e.target.id === 'resultImg' && e.target.files[0]) {
+      try {
+        renderDetail.picked = (await compress(e.target.files[0])).blob;
+        const lbl = $('#resultPick');
+        lbl.classList.add('picked');
+        lbl.querySelector('span').textContent = 'Imagem ✓';
+        fx.tap();
+      } catch (err) { toast(err.message); }
+      return;
+    }
     if (e.target.id === 'afterFile' && e.target.files[0]) {
       try {
         const { blob } = await compress(e.target.files[0]);
