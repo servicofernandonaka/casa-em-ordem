@@ -17,6 +17,7 @@ const STYLES = [
   ['aconchegante', 'Aconchego', 'aconchegante, organizado mas com cara de lar', 'heart', 'Cara de lar'],
 ];
 const GEMINI_URL = 'https://gemini.google.com/app';
+const APP_VERSION = '9';
 
 const roomOf = (id) => ROOMS.find((r) => r[0] === id) || ROOMS[ROOMS.length - 1];
 const styleOf = (id) => STYLES.find((s) => s[0] === id) || STYLES[0];
@@ -498,7 +499,8 @@ async function withModels(models, fn, notify) {
       if (hint && !queue.includes(hint)) queue.splice(i + 1, 0, hint);
       const canMove = ['model', 'busy', 'quota', 'noquota', 'timeout', 'other', 'thinking'].includes(e.kind);
       if (!canMove || i === queue.length - 1) {
-        e.detail = log.join('\n');
+        const when = new Date().toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+        e.detail = `Tentativa de ${when} · app versão ${APP_VERSION}\n${log.join('\n')}`;
         throw e;
       }
     }
@@ -1035,6 +1037,8 @@ function renderConfig() {
         <li>Se a chave gratuita não gerar a imagem do depois, o app oferece fazer pelo app do Gemini, em um passo só.</li>
       </ul>
     </section>
+
+    <p class="hint reveal" style="margin-top:18px">Casa em Ordem · versão ${APP_VERSION}</p>
 
     <details class="panel notes reveal">
       <summary><span class="label">Avançado</span></summary>
@@ -1621,5 +1625,15 @@ function tickFocus() {
 
 navigate();
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
-  navigator.serviceWorker.register('sw.js').catch(() => {});
+  // Quando uma versão nova assume, recarrega uma vez para usá-la
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloaded) return;
+    reloaded = true;
+    location.reload();
+  });
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' })
+    .then((reg) => reg.update())
+    .catch(() => {});
 }
