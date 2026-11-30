@@ -706,3 +706,12 @@ details.gem-box[open] > summary { margin-bottom: 16px; }
   border-radius: var(--r-sm); border: 1px solid rgba(255, 255, 255, .25); background: transparent; color: #fff; cursor: pointer; font-size: .8rem;
 }
 .ov-cancel svg.i { width: 16px; height: 16px; }
+.flow { margin: 12px 0 0; padding: 0; list-style: none; display: grid; gap: 8px; counter-reset: f; }
+.flow li { display: flex; gap: 10px; align-items: center; color: var(--muted); font-size: .92rem; }
+.flow li::before {
+  counter-increment: f; content: counter(f); width: 26px; height: 26px; flex: none; border-radius: 50%;
+  display: grid; place-items: center; font: .8rem var(--mono); border: 1px solid var(--line-hi);
+}
+.flow li.on { color: var(--text); }
+.flow li.on::before { border-color: var(--accent); color: var(--accent); box-shadow: 0 0 10px var(--accent-glow); }
+.flow b { color: inherit; }

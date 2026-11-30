@@ -17,7 +17,7 @@ const STYLES = [
   ['aconchegante', 'Aconchego', 'aconchegante, organizado mas com cara de lar', 'heart', 'Cara de lar'],
 ];
 const GEMINI_URL = 'https://gemini.google.com/app';
-const APP_VERSION = '11';
+const APP_VERSION = '12';
 
 const roomOf = (id) => ROOMS.find((r) => r[0] === id) || ROOMS[ROOMS.length - 1];
 const styleOf = (id) => STYLES.find((s) => s[0] === id) || STYLES[0];
@@ -421,12 +421,17 @@ const settings = (() => {
       if (s.imageModel) return list(s.imageModel);
       return [...new Set([...(s.found?.image || []), ...list(DEFAULT_MODELS.image)])];
     },
+    get orKey() { return s.orKey || ''; },
+    set orKey(v) { s.orKey = String(v || '').trim(); persist(); },
+    get orModel() { return s.orModel || 'openrouter/free'; },
+    set orModel(v) { s.orModel = String(v || '').trim() || undefined; persist(); },
     get found() { return s.found || null; },
     set found(v) { s.found = v; persist(); },
     setModels(t, i) { s.textModel = t.trim() || undefined; s.imageModel = i.trim() || undefined; persist(); },
   };
 })();
-const hasKey = () => !!settings.key;
+const hasKey = () => !!settings.key;            // Gemini: plano (reserva) e imagem
+const hasAuto = () => !!(settings.orKey || settings.key); // algum provedor para o plano
 
 // Intercala: flash mais novo, lite mais novo, flash seguinte, lite seguinte…
 function alternate(names) {
@@ -558,6 +563,116 @@ const blobToB64 = (blob) => new Promise((res, rej) => {
   fr.readAsDataURL(blob);
 });
 
+/* ---------- OpenRouter: modelos gratuitos com foto (plano) ---------- */
+const OR_API = 'https://openrouter.ai/api/v1';
+
+async function orOnce(path, { body, method = 'POST', key = settings.orKey, timeout = 60000, job } = {}) {
+  if (job?.cancelled) throw new ApiError('Cancelado.', 'cancel');
+  const ctrl = new AbortController();
+  if (job) job.ctrl = ctrl;
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, timeout);
+  let r;
+  try {
+    r = await fetch(`${OR_API}/${path}`, {
+      method,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}`, 'HTTP-Referer': location.origin, 'X-Title': 'Casa em Ordem' },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: ctrl.signal,
+    });
+  } catch {
+    if (job?.cancelled) throw new ApiError('Cancelado.', 'cancel');
+    if (timedOut) throw new ApiError(`O OpenRouter não respondeu em ${Math.round(timeout / 1000)} segundos.`, 'timeout');
+    throw new ApiError('Sem conexão com o OpenRouter. Confira a internet.', 'network');
+  } finally {
+    clearTimeout(timer);
+  }
+  const j = await r.json().catch(() => ({}));
+  const err = j.error || (r.ok ? j.choices?.[0]?.error : null);
+  if (r.ok && !err) return j;
+  const status = r.ok ? err.code || 500 : r.status;
+  const raw = err?.metadata?.raw ? `${err.message} · ${String(err.metadata.raw).slice(0, 120)}` : err?.message || '';
+  const fail = (msg, kind) => { const e = new ApiError(msg, kind, status); e.raw = raw; throw e; };
+  if (status === 401) fail('Chave do OpenRouter inválida. Confira nas configurações.', 'key');
+  if (/data policy|privacy/i.test(raw)) fail('Libere os modelos gratuitos na privacidade do OpenRouter (openrouter.ai/settings/privacy).', 'policy');
+  if (status === 402) fail('O OpenRouter pediu créditos para este pedido.', 'noquota');
+  if (status === 429) fail(/per-day|per day|daily/i.test(raw) ? 'Acabou a cota diária gratuita do OpenRouter.' : 'Muitos pedidos por minuto no OpenRouter.', /per-day|per day|daily/i.test(raw) ? 'noquota' : 'quota');
+  if (status === 404) fail('Nenhum modelo gratuito com foto disponível agora.', 'model');
+  if (status >= 500) fail('Os modelos gratuitos estão ocupados agora.', 'busy');
+  fail(raw || `Erro ${status} no OpenRouter.`, 'other');
+}
+
+async function orPlan(a, notify, job) {
+  const data = await blobToB64(await apiPhoto(a.before));
+  const body = {
+    model: settings.orModel,
+    messages: [{ role: 'user', content: [
+      { type: 'text', text: planPromptApi(a) },
+      { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${data}` } },
+    ] }],
+    temperature: 0.4,
+  };
+  for (let i = 0; ; i++) {
+    try {
+      const j = await orOnce('chat/completions', { body, job, timeout: 60000 });
+      let text = j.choices?.[0]?.message?.content;
+      if (Array.isArray(text)) text = text.map((p) => p.text || '').join('');
+      return toPlan(String(text || ''), j.model);
+    } catch (e) {
+      const again = i < 1 && (e.kind === 'busy' || e.kind === 'quota' || e.kind === 'other');
+      if (!again || job?.cancelled) throw e;
+      notify?.('Modelo gratuito ocupado, tentando outro…');
+      await sleep(e.kind === 'quota' ? 6000 : 1500);
+    }
+  }
+}
+
+/* Converte a resposta (JSON, às vezes dentro de ```json, ou texto livre) em plano */
+function toPlan(text, model) {
+  let out = null;
+  const clean = text.replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, '');
+  try { out = JSON.parse(clean); } catch {
+    const a = clean.indexOf('{'), b = clean.lastIndexOf('}');
+    if (a >= 0 && b > a) { try { out = JSON.parse(clean.slice(a, b + 1)); } catch { /* texto livre */ } }
+  }
+  if (!out) {
+    const p = parsePlan(text);
+    if (p.tasks.length) return { ...p, by: model };
+    throw new ApiError('Resposta inesperada do modelo. Tente de novo.', 'other');
+  }
+  const tasks = (out.tasks || []).filter((t) => t?.text).map((t) => ({
+    id: uid(), text: String(t.text).trim(), done: false,
+    min: Number.isFinite(+t.min) && +t.min > 0 ? Math.round(+t.min) : null,
+  }));
+  if (!tasks.length) throw new ApiError('O modelo não devolveu etapas. Tente de novo.', 'other');
+  return { diagnosis: String(out.diagnosis || '').trim(), tip: String(out.tip || '').trim(), tasks, by: model };
+}
+
+/* Plano: OpenRouter primeiro, Gemini como reserva */
+const stampNow = () => `Tentativa de ${new Date().toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })} · app versão ${APP_VERSION}`;
+async function apiPlan(a, notify, job) {
+  const lines = [];
+  if (settings.orKey) {
+    try {
+      notify?.('Lendo o ambiente com modelos gratuitos (OpenRouter)…');
+      return await orPlan(a, notify, job);
+    } catch (e) {
+      if (e.kind === 'cancel') throw e;
+      lines.push(`OpenRouter (${settings.orModel}) → ${e.status ? `HTTP ${e.status}` : e.kind}: ${(e.raw || e.message).slice(0, 200)}`);
+      if (!settings.key) { e.detail = `${stampNow()}\n${lines.join('\n')}`; throw e; }
+      notify?.('OpenRouter indisponível, tentando o Gemini…');
+    }
+  }
+  try {
+    return await geminiPlan(a, notify, job);
+  } catch (e) {
+    if (lines.length && e.kind !== 'cancel') {
+      e.detail = `${stampNow()}\n${lines.join('\n')}\n${(e.detail || '').split('\n').slice(1).join('\n')}`;
+    }
+    throw e;
+  }
+}
+
 // Tenta o pedido completo e, se o modelo recusar um parâmetro (HTTP 400), versões mais simples
 async function withVariants(m, variants, call) {
   for (let v = 0; v < variants.length; v++) {
@@ -568,7 +683,7 @@ async function withVariants(m, variants, call) {
   }
 }
 
-async function apiPlan(a, notify, job) {
+async function geminiPlan(a, notify, job) {
   await ensureModels();
   const data = await blobToB64(await apiPhoto(a.before));
   const base = (cfg) => ({
@@ -596,18 +711,7 @@ async function apiPlan(a, notify, job) {
     (m, last) => withVariants(m, variants(m), (body) => gemini(`models/${m}:generateContent`, { body, notify, job, last, timeout: 45000 })), notify);
   if (j.promptFeedback?.blockReason) throw new ApiError('O Gemini recusou analisar esta foto.', 'blocked');
   const text = j.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
-  let out;
-  try { out = JSON.parse(text.replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, '')); } catch {
-    const p = parsePlan(text);
-    if (p.tasks.length) return p;
-    throw new ApiError('Resposta inesperada do Gemini. Tente de novo.', 'other');
-  }
-  const tasks = (out.tasks || []).filter((t) => t?.text).map((t) => ({
-    id: uid(), text: String(t.text).trim(), done: false,
-    min: Number.isFinite(+t.min) && +t.min > 0 ? Math.round(+t.min) : null,
-  }));
-  if (!tasks.length) throw new ApiError('O Gemini não devolveu etapas. Tente de novo.', 'other');
-  return { diagnosis: String(out.diagnosis || '').trim(), tip: String(out.tip || '').trim(), tasks };
+  return toPlan(text, 'gemini');
 }
 
 async function apiImage(a, notify, job) {
@@ -633,7 +737,7 @@ function refreshIfOn(id) {
   render().then(() => scrollTo(0, y));
 }
 async function runAuto(id, { plan = true, image = true } = {}) {
-  if (jobs.has(id) || !hasKey()) return;
+  if (jobs.has(id) || !hasAuto()) return;
   const patch = async (p) => { const r = await db.get(id); if (!r) return null; Object.assign(r, p); await db.put(r); return r; };
   try {
     let rec = await db.get(id);
@@ -647,12 +751,12 @@ async function runAuto(id, { plan = true, image = true } = {}) {
         fx.ok();
       } catch (e) {
         if (e.kind === 'cancel') { await patch({ planError: null }); toast('Análise cancelada.'); return; }
-        await patch({ planError: e.message, planErrorDetail: e.detail || null });
+        await patch({ planError: e.message, planErrorKind: e.kind, planErrorDetail: e.detail || null });
         fx.del();
         return;
       }
     }
-    if (image && rec && !rec.after) {
+    if (image && rec && !rec.after && hasKey()) {
       const job = { stage: 'image', t0: Date.now(), note: '' };
       jobs.set(id, job);
       refreshIfOn(id);
@@ -768,7 +872,7 @@ async function renderHome() {
     const [, icon, name] = roomOf(a.room);
     const n = a.tasks.length, d = a.tasks.filter((t) => t.done).length;
     const state = jobs.has(a.id) ? 'novo' : !n ? 'novo' : d === n ? 'ok' : 'ativo';
-    const label = jobs.has(a.id) ? 'ANALISANDO…' : { novo: hasKey() ? 'AGUARDANDO ANÁLISE' : 'AGUARDANDO GEMINI', ativo: 'EM ANDAMENTO', ok: 'CONCLUÍDO' }[state];
+    const label = jobs.has(a.id) ? 'ANALISANDO…' : { novo: hasAuto() ? 'AGUARDANDO ANÁLISE' : 'AGUARDANDO GEMINI', ativo: 'EM ANDAMENTO', ok: 'CONCLUÍDO' }[state];
     const p = n ? d / n : 0;
     return `<a class="cycle-card" href="#a/${a.id}">
       <div class="cc-img"><img src="${blobUrl(a.after || a.before)}" alt="" loading="lazy"><span class="cc-status s-${state}">${label}</span></div>
@@ -802,7 +906,7 @@ async function renderHome() {
       </div>
     </section>
     ${continueCard}
-    ${hasKey() ? '' : `<a class="panel auto-banner reveal" href="#config"><span class="bolt">${ic('bolt')}</span><div><strong>Ative o modo automático</strong><small>O plano sai em segundos, sem abrir o Gemini. Grátis.</small></div>${ic('chevron')}</a>`}
+    ${hasAuto() ? '' : `<a class="panel auto-banner reveal" href="#config"><span class="bolt">${ic('bolt')}</span><div><strong>Ative o modo automático</strong><small>Com uma chave grátis (OpenRouter ou Gemini), o plano sai em segundos.</small></div>${ic('chevron')}</a>`}
     <a class="btn ${resume ? '' : 'primary glow'} xl reveal" href="#nova">${ic('power')} Iniciar novo ciclo</a>
     ${items.length
       ? `<div class="sec-head reveal"><h2>Seus ciclos</h2><span class="chip-led">${((n) => `${n} ${n === 1 ? 'ATIVO' : 'ATIVOS'}`)(items.filter((a) => a.tasks.some((t) => !t.done)).length)}</span></div>
@@ -992,7 +1096,7 @@ function renderNew() {
     };
     await db.put(a);
     navigator.storage?.persist?.();
-    if (hasKey()) runAuto(a.id);
+    if (hasAuto()) runAuto(a.id);
     fx.start();
     startBtn.classList.add('launch');
     setTimeout(() => (location.hash = `a/${a.id}`), reduceMotion ? 0 : 450);
@@ -1024,6 +1128,24 @@ function renderNew() {
 
 function renderConfig() {
   const m = settings.raw;
+  const keyPanel = (k, { title, on, desc, steps, value, note = '' }) => `
+    <section class="panel reveal">
+      <div class="panel-head"><span class="label">${title}</span>
+        <span class="chip-led ${on ? '' : 'off'}">${on ? 'ATIVO' : 'DESLIGADO'}</span></div>
+      <p>${desc}</p>
+      <ol class="howto">${steps.map((x) => `<li>${x}</li>`).join('')}</ol>
+      ${note}
+      <div class="key-field">
+        <input id="key-${k}" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Cole a chave aqui" value="${esc(value)}" aria-label="${title}">
+        <button class="icon-btn" data-act="eye" data-k="${k}" aria-label="Mostrar ou esconder a chave">${ic('eye')}</button>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn" data-act="paste-key" data-k="${k}">${ic('paste')} Colar</button>
+        <button class="btn primary" data-act="save-key" data-k="${k}">${ic('check')} Testar e salvar</button>
+      </div>
+      ${on ? `<button class="btn ghost danger block" data-act="remove-key" data-k="${k}" style="margin-top:8px">${ic('trash')} Remover chave deste aparelho</button>` : ''}
+    </section>`;
+
   app.innerHTML = `
     <header class="topbar reveal">
       <a class="icon-btn" href="#" aria-label="Voltar">${ic('back')}</a>
@@ -1031,32 +1153,46 @@ function renderConfig() {
       ${soundBtn()}
     </header>
 
-    <section class="panel reveal">
-      <div class="panel-head"><span class="label">Chave do Gemini</span>
-        <span class="chip-led ${hasKey() ? '' : 'off'}">${hasKey() ? 'ATIVO' : 'DESLIGADO'}</span></div>
-      <p>Com uma chave gratuita do Google, o app analisa a foto sozinho: o programa aparece em segundos, sem abrir o Gemini.</p>
-      <ol class="howto">
-        <li>Abra <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> e entre com sua conta Google.</li>
-        <li>Toque em <b>Create API key</b>. Não precisa de cartão.</li>
-        <li>Copie a chave e cole aqui embaixo.</li>
+    <section class="panel reveal order">
+      <span class="label">Como o app monta o plano</span>
+      <ol class="flow">
+        <li class="${settings.orKey ? 'on' : ''}"><span><b>OpenRouter</b> · modelos gratuitos, tenta primeiro</span></li>
+        <li class="${settings.key ? 'on' : ''}"><span><b>Gemini</b> · reserva do plano e imagem do depois</span></li>
+        <li class="on"><span><b>App do Gemini</b> · sempre disponível, um passo só</span></li>
       </ol>
-      <div class="key-field">
-        <input id="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Cole a chave aqui" value="${esc(settings.key)}" aria-label="Chave do Gemini">
-        <button class="icon-btn" data-act="eye" aria-label="Mostrar ou esconder a chave">${ic('eye')}</button>
-      </div>
-      <div class="row" style="margin-top:12px">
-        <button class="btn" data-act="paste-key">${ic('paste')} Colar</button>
-        <button class="btn primary" data-act="save-key">${ic('check')} Testar e salvar</button>
-      </div>
-      ${hasKey() ? `<button class="btn ghost danger block" data-act="remove-key" style="margin-top:8px">${ic('trash')} Remover chave deste aparelho</button>` : ''}
     </section>
+
+    ${keyPanel('or', {
+      title: '1 · Chave do OpenRouter',
+      on: !!settings.orKey,
+      desc: 'Usa modelos gratuitos de vários fornecedores para ler a foto e montar o programa. Cota gratuita de cerca de 50 análises por dia.',
+      steps: [
+        'Abra <a href="https://openrouter.ai/settings/keys" target="_blank" rel="noopener">openrouter.ai/settings/keys</a> e entre (dá para usar a conta Google).',
+        'Toque em <b>Create Key</b>. Não precisa de cartão.',
+        'Copie a chave (começa com <b>sk-or-</b>) e cole aqui embaixo.',
+      ],
+      note: '<p class="hint" style="text-align:left;margin:-4px 0 12px">Se aparecer erro de "privacidade", libere os modelos gratuitos em <a href="https://openrouter.ai/settings/privacy" target="_blank" rel="noopener">openrouter.ai/settings/privacy</a>.</p>',
+      value: settings.orKey,
+    })}
+
+    ${keyPanel('gm', {
+      title: '2 · Chave do Gemini',
+      on: hasKey(),
+      desc: 'Reserva para o plano e única forma automática de gerar a imagem do depois (quando a cota gratuita do Google permite).',
+      steps: [
+        'Abra <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> e entre com sua conta Google.',
+        'Toque em <b>Create API key</b>. Não precisa de cartão.',
+        'Copie a chave e cole aqui embaixo.',
+      ],
+      value: settings.key,
+    })}
 
     <section class="panel reveal">
       <span class="label">Bom saber</span>
       <ul class="facts">
-        <li>A chave fica salva só neste aparelho. Cada pessoa da família cola a sua, ou a mesma, dividindo a cota diária gratuita.</li>
-        <li>No plano gratuito, o Google pode usar o que é enviado (as fotos) para melhorar os produtos dele.</li>
-        <li>Se a chave gratuita não gerar a imagem do depois, o app oferece fazer pelo app do Gemini, em um passo só.</li>
+        <li>As chaves ficam salvas só neste aparelho. Cada pessoa da família cola as suas, ou as mesmas, dividindo a cota diária gratuita.</li>
+        <li>Nos planos gratuitos, os fornecedores podem guardar o que é enviado (as fotos) para melhorar os produtos deles.</li>
+        <li>Se nenhuma chave conseguir, o app oferece fazer pelo app do Gemini, em um passo só.</li>
       </ul>
     </section>
 
@@ -1064,36 +1200,44 @@ function renderConfig() {
 
     <details class="panel notes reveal">
       <summary><span class="label">Avançado</span></summary>
-      <p class="muted-p" style="margin-top:12px;font-size:.88rem">O app pergunta ao Google quais modelos a sua chave pode usar e escolhe os mais novos sozinho. Só preencha abaixo se quiser forçar outros.</p>
+      <label class="fld">Modelo do OpenRouter<input id="mOr" value="${esc(settings.orModel)}" autocapitalize="off" spellcheck="false"></label>
+      <p class="hint" style="text-align:left;margin-top:6px">Padrão: <b>openrouter/free</b> (escolhe sozinho um modelo gratuito que aceita foto).</p>
+      <p class="muted-p" style="margin-top:16px;font-size:.88rem">Gemini: o app pergunta ao Google quais modelos a sua chave pode usar e escolhe os mais novos sozinho. Só preencha abaixo se quiser forçar outros.</p>
       ${settings.found ? `<p class="hint" style="text-align:left;margin-top:8px">Detectados · texto: ${esc(settings.found.text.slice(0, 4).join(', ') || 'nenhum')}<br>imagem: ${esc(settings.found.image.slice(0, 3).join(', ') || 'nenhum')}</p>` : ''}
-      <label class="fld">Modelo de texto (opcional)<input id="mText" value="${esc(m.textModel)}" placeholder="automático" autocapitalize="off" spellcheck="false"></label>
-      <label class="fld">Modelo de imagem (opcional)<input id="mImage" value="${esc(m.imageModel)}" placeholder="automático" autocapitalize="off" spellcheck="false"></label>
+      <label class="fld">Gemini · texto (opcional)<input id="mText" value="${esc(m.textModel)}" placeholder="automático" autocapitalize="off" spellcheck="false"></label>
+      <label class="fld">Gemini · imagem (opcional)<input id="mImage" value="${esc(m.imageModel)}" placeholder="automático" autocapitalize="off" spellcheck="false"></label>
       <p class="hint" style="text-align:left;margin-top:8px">Separe alternativas por vírgula: o app tenta na ordem.</p>
       <div class="row" style="margin-top:12px"><button class="btn" data-act="reset-models">Automático</button><button class="btn" data-act="save-models">Salvar modelos</button></div>
     </details>`;
 
-  const keyInput = $('#key');
   app.onclick = async (e) => {
     const btn = e.target.closest('[data-act]');
     if (!btn) return;
+    const k = btn.dataset.k;
+    const input = k ? $(`#key-${k}`) : null;
     switch (btn.dataset.act) {
-      case 'eye': keyInput.type = keyInput.type === 'password' ? 'text' : 'password'; return;
+      case 'eye': input.type = input.type === 'password' ? 'text' : 'password'; return;
       case 'paste-key':
-        try { keyInput.value = (await navigator.clipboard.readText()).trim(); fx.tap(); }
-        catch { keyInput.focus(); toast('Toque e segure no campo e escolha "Colar".'); }
+        try { input.value = (await navigator.clipboard.readText()).trim(); fx.tap(); }
+        catch { input.focus(); toast('Toque e segure no campo e escolha "Colar".'); }
         return;
       case 'save-key': {
-        const k = keyInput.value.trim();
-        if (!k) return toast('Cole a chave primeiro.');
+        const v = input.value.trim();
+        if (!v) return toast('Cole a chave primeiro.');
         btn.disabled = true;
         btn.innerHTML = `<span class="dot busy"></span> Testando…`;
         try {
-          let found = null;
-          try { found = await discoverModels(k); } catch (err) { if (err.kind === 'key') throw err; }
-          settings.key = k;
-          if (found) settings.found = found;
+          if (k === 'or') {
+            await orOnce('key', { method: 'GET', key: v, timeout: 15000 });
+            settings.orKey = v;
+          } else {
+            let found = null;
+            try { found = await discoverModels(v); } catch (err) { if (err.kind === 'key') throw err; }
+            settings.key = v;
+            if (found) settings.found = found;
+          }
           fx.done();
-          toast('Chave válida! Modo automático ativado.', { ms: 4000 });
+          toast(`Chave ${k === 'or' ? 'do OpenRouter' : 'do Gemini'} válida!`, { ms: 4000 });
           render();
         } catch (err) {
           fx.del();
@@ -1104,20 +1248,22 @@ function renderConfig() {
         return;
       }
       case 'remove-key':
-        if (!confirm('Remover a chave deste aparelho? O app volta a usar o app do Gemini.')) return;
-        settings.key = '';
+        if (!confirm('Remover esta chave deste aparelho?')) return;
+        if (k === 'or') settings.orKey = ''; else settings.key = '';
         fx.del();
         render();
         return;
       case 'reset-models':
         settings.setModels('', '');
+        settings.orModel = '';
         settings.found = undefined;
-        try { settings.found = await discoverModels(); } catch { /* usa a reserva */ }
+        if (hasKey()) { try { settings.found = await discoverModels(); } catch { /* usa a reserva */ } }
         toast('Modelos automáticos restaurados.');
         render();
         return;
       case 'save-models':
         settings.setModels($('#mText').value, $('#mImage').value);
+        settings.orModel = $('#mOr').value;
         fx.ok();
         toast('Modelos salvos.');
         return;
@@ -1160,7 +1306,7 @@ async function renderDetail(id) {
   const curIdx = current ? a.tasks.indexOf(current) : -1;
   const timing = focusTimer && focusTimer.aid === a.id && current && focusTimer.tid === current.id;
   const job = jobs.get(a.id);
-  const auto = hasKey() && !a.manual;
+  const auto = hasAuto() && !a.manual;
   if (focusTimer && !timing && focusTimer.aid === a.id) stopFocus();
 
   /* Visor da foto / antes e depois */
@@ -1178,7 +1324,7 @@ async function renderDetail(id) {
 
   /* Assistente Gemini */
   const pipeHead = `<div class="pipe-head"><span class="gem">${ic('spark')}</span><div><span class="label">Assistente</span><h2>Gemini</h2></div>
-    <span class="chip-led ${hasKey() ? '' : 'off'}" style="margin-left:auto">${hasKey() ? 'AUTOMÁTICO' : 'PELO APP'}</span></div>`;
+    <span class="chip-led ${hasAuto() ? '' : 'off'}" style="margin-left:auto">${hasAuto() ? 'AUTOMÁTICO' : 'PELO APP'}</span></div>`;
   const busy = job ? 'disabled' : '';
 
   // Sem plano, modo app: uma ida só ao Gemini
@@ -1201,11 +1347,11 @@ async function renderDetail(id) {
            <label class="btn" id="resultPick">${ic('image')} <span>Imagem</span><input class="sr-file" type="file" accept="image/*" id="resultImg"></label></div>
          <button class="btn primary" data-act="load-result">${ic('check')} Carregar resultado</button>
        </div>`)}
-    ${hasKey() ? `<button class="btn ghost block" data-act="auto-plan" style="margin-top:8px">${ic('bolt')} Voltar ao modo automático</button>` : ''}`;
+    ${hasAuto() ? `<button class="btn ghost block" data-act="auto-plan" style="margin-top:8px">${ic('bolt')} Voltar ao modo automático</button>` : ''}`;
 
   // Sem plano, modo automático
   const autoSetup = `
-    ${a.planError ? `<p class="warn">${ic('alert')}<span>${esc(a.planError)} Tentei de novo e com outros modelos, sem sucesso. Aguarde um pouco e tente outra vez, ou faça pelo app do Gemini.</span></p>
+    ${a.planError ? `<p class="warn">${ic('alert')}<span>${esc(a.planError)}${['busy', 'quota', 'noquota', 'timeout', 'network', 'model'].includes(a.planErrorKind) ? ' Tentei de novo e com outros modelos, sem sucesso. Aguarde um pouco e tente outra vez, ou faça pelo app do Gemini.' : ''}</span></p>
       ${a.planErrorDetail ? `<details class="prompt"><summary>Detalhes técnicos</summary><pre>${esc(a.planErrorDetail)}</pre></details>` : ''}` : '<p class="muted-p">Esta foto ainda não foi analisada.</p>'}
     <div class="actions"><button class="btn primary" data-act="auto-plan">${ic('bolt')} ${a.planError ? 'Tentar de novo' : 'Analisar agora'}</button>
       <button class="btn" data-act="go-manual">${ic('send')} Fazer pelo app Gemini</button></div>`;
@@ -1244,7 +1390,7 @@ async function renderDetail(id) {
       <h3>Refazer o programa</h3>
       <p>Troca as etapas atuais por um plano novo.</p>
       <div class="actions">
-        ${hasKey() ? `<button class="btn" data-act="auto-plan" ${busy}>${ic('reset')} Analisar de novo</button>` : ''}
+        ${hasAuto() ? `<button class="btn" data-act="auto-plan" ${busy}>${ic('reset')} Analisar de novo</button>` : ''}
         <textarea id="answer" placeholder="Ou cole aqui uma resposta do Gemini"></textarea>
         <div class="row"><button class="btn" data-act="paste">${ic('paste')} Colar</button><button class="btn" data-act="parse">Carregar</button></div>
       </div>
@@ -1289,7 +1435,7 @@ async function renderDetail(id) {
   }
 
   const program = hasPlan ? `
-    ${a.diagnosis || a.tip ? `<section class="panel reading reveal"><span class="label">Leitura do ambiente</span>
+    ${a.diagnosis || a.tip ? `<section class="panel reading reveal"><span class="label">Leitura do ambiente${a.by ? ` · via ${esc(a.by.replace(/:free$/, ''))}` : ''}</span>
       ${a.diagnosis ? `<p>${esc(a.diagnosis)}</p>` : ''}${a.tip ? `<p class="tip"><b>Para manter:</b> ${esc(a.tip)}</p>` : ''}</section>` : ''}
     <div class="sec-head reveal"><h2>Programa</h2><span class="chip-led">${done}/${total}</span></div>
     <p class="hint reveal" style="text-align:left;margin:-4px 2px 10px">Deslize → para concluir · ← para remover</p>
@@ -1517,7 +1663,7 @@ async function renderDetail(id) {
         return;
       }
       case 'auto-plan': {
-        if (!hasKey()) return (location.hash = 'config');
+        if (!hasAuto()) return (location.hash = 'config');
         stopFocus();
         fx.start();
         await save({ manual: false, planError: null });
