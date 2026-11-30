@@ -1,6 +1,6 @@
 // Guarda os arquivos do app para funcionar sem internet.
 // Com internet, sempre busca a versão mais nova primeiro (o app está em evolução).
-const VERSION = 'casa-em-ordem-v10';
+const VERSION = 'casa-em-ordem-v11';
 const SHELL = [
   './', 'index.html', 'app.js', 'styles.css', 'manifest.webmanifest',
   'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'

@@ -17,7 +17,7 @@ const STYLES = [
   ['aconchegante', 'Aconchego', 'aconchegante, organizado mas com cara de lar', 'heart', 'Cara de lar'],
 ];
 const GEMINI_URL = 'https://gemini.google.com/app';
-const APP_VERSION = '10';
+const APP_VERSION = '11';
 
 const roomOf = (id) => ROOMS.find((r) => r[0] === id) || ROOMS[ROOMS.length - 1];
 const styleOf = (id) => STYLES.find((s) => s[0] === id) || STYLES[0];
@@ -544,6 +544,13 @@ async function ensureModels() {
   try { settings.found = await discoverModels(); } catch { discoverFailedAt = Date.now(); }
 }
 
+// Foto menor para a API: envio mais rápido em redes de celular (o Gemini não precisa de mais que isso)
+const apiPhotoCache = new WeakMap();
+async function apiPhoto(blob) {
+  if (!apiPhotoCache.has(blob)) apiPhotoCache.set(blob, (await compress(blob, 1024)).blob);
+  return apiPhotoCache.get(blob);
+}
+
 const blobToB64 = (blob) => new Promise((res, rej) => {
   const fr = new FileReader();
   fr.onload = () => res(String(fr.result).split(',')[1]);
@@ -563,7 +570,7 @@ async function withVariants(m, variants, call) {
 
 async function apiPlan(a, notify, job) {
   await ensureModels();
-  const data = await blobToB64(a.before);
+  const data = await blobToB64(await apiPhoto(a.before));
   const base = (cfg) => ({
     contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/jpeg', data } }, { text: planPromptApi(a) }] }],
     generationConfig: { temperature: 0.4, ...cfg },
@@ -605,7 +612,7 @@ async function apiPlan(a, notify, job) {
 
 async function apiImage(a, notify, job) {
   await ensureModels();
-  const data = await blobToB64(a.before);
+  const data = await blobToB64(await apiPhoto(a.before));
   const body = (mods) => ({
     contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/jpeg', data } }, { text: imageEditPrompt(a) }] }],
     generationConfig: { responseModalities: mods },
