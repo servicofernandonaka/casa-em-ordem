@@ -715,3 +715,15 @@ details.gem-box[open] > summary { margin-bottom: 16px; }
 .flow li.on { color: var(--text); }
 .flow li.on::before { border-color: var(--accent); color: var(--accent); box-shadow: 0 0 10px var(--accent-glow); }
 .flow b { color: inherit; }
+.current-pick { margin: 4px 0 12px; font-size: .92rem; }
+.img-models { display: grid; gap: 8px; max-height: 420px; overflow-y: auto; padding-right: 2px; }
+.img-model {
+  position: relative; display: grid; gap: 2px; text-align: left; padding: 12px 34px 12px 14px; cursor: pointer;
+  border-radius: var(--r-md); border: 1px solid var(--line); background: var(--bg-2);
+}
+.img-model small { color: var(--muted); font-size: .8rem; }
+.img-model code { font: .72rem var(--mono); color: var(--muted); opacity: .8; }
+.img-model .mode-led { position: absolute; top: 14px; right: 14px; width: 8px; height: 8px; border-radius: 50%; background: var(--line-hi); }
+.img-model[aria-checked="true"] { border-color: var(--accent); box-shadow: 0 0 20px -8px var(--accent-glow); }
+.img-model[aria-checked="true"] .mode-led { background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+.flow li > span { flex: 1; }

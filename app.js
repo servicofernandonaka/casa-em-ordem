@@ -17,7 +17,7 @@ const STYLES = [
   ['aconchegante', 'Aconchego', 'aconchegante, organizado mas com cara de lar', 'heart', 'Cara de lar'],
 ];
 const GEMINI_URL = 'https://gemini.google.com/app';
-const APP_VERSION = '12';
+const APP_VERSION = '13';
 
 const roomOf = (id) => ROOMS.find((r) => r[0] === id) || ROOMS[ROOMS.length - 1];
 const styleOf = (id) => STYLES.find((s) => s[0] === id) || STYLES[0];
@@ -425,6 +425,10 @@ const settings = (() => {
     set orKey(v) { s.orKey = String(v || '').trim(); persist(); },
     get orModel() { return s.orModel || 'openrouter/free'; },
     set orModel(v) { s.orModel = String(v || '').trim() || undefined; persist(); },
+    get orImage() { return s.orImage || null; },          // { id, name, mods: [...] } escolhido pela pessoa
+    set orImage(v) { s.orImage = v || undefined; persist(); },
+    get costs() { return s.costs || {}; },                 // custo real da última imagem por modelo (US$)
+    setCost(id, usd) { s.costs = { ...(s.costs || {}), [id]: usd }; persist(); },
     get found() { return s.found || null; },
     set found(v) { s.found = v; persist(); },
     setModels(t, i) { s.textModel = t.trim() || undefined; s.imageModel = i.trim() || undefined; persist(); },
@@ -432,6 +436,7 @@ const settings = (() => {
 })();
 const hasKey = () => !!settings.key;            // Gemini: plano (reserva) e imagem
 const hasAuto = () => !!(settings.orKey || settings.key); // algum provedor para o plano
+const hasImgAuto = () => !!((settings.orKey && settings.orImage) || settings.key); // imagem automática
 
 // Intercala: flash mais novo, lite mais novo, flash seguinte, lite seguinte…
 function alternate(names) {
@@ -714,7 +719,7 @@ async function geminiPlan(a, notify, job) {
   return toPlan(text, 'gemini');
 }
 
-async function apiImage(a, notify, job) {
+async function geminiImage(a, notify, job) {
   await ensureModels();
   const data = await blobToB64(await apiPhoto(a.before));
   const body = (mods) => ({
@@ -727,6 +732,79 @@ async function apiImage(a, notify, job) {
   if (!part) throw new ApiError('O Gemini não devolveu imagem desta vez.', 'noimage');
   const raw = await (await fetch(`data:${part.inlineData.mimeType || 'image/png'};base64,${part.inlineData.data}`)).blob();
   return (await compress(raw)).blob;
+}
+
+/* Lista de modelos de imagem do OpenRouter que aceitam foto, com estimativa de preço */
+const usd = (v) => {
+  const n = Number(v) || 0;
+  return n < 0.01 ? `US$ ${n.toFixed(4).replace('.', ',')}` : `US$ ${n.toFixed(3).replace('.', ',')}`;
+};
+function estimateImageCost(m) {
+  // Estimativa grosseira: preço por pedido + ~1.300 tokens de imagem de saída (o padrão das imagens 1024 px)
+  const p = m.pricing || {}, n = (x) => Number(x) || 0;
+  const perToken = n(p.image_output) || n(p.completion);
+  const est = n(p.request) + perToken * 1300 + n(p.image);
+  return est > 0 ? est : null;
+}
+async function listImageModels() {
+  const j = await orOnce('models?output_modalities=image', { method: 'GET', timeout: 20000 });
+  return (j.data || [])
+    .filter((m) => (m.architecture?.input_modalities || []).includes('image') && (m.architecture?.output_modalities || []).includes('image'))
+    .map((m) => ({ id: m.id, name: m.name || m.id, mods: m.architecture.output_modalities, est: estimateImageCost(m), free: /:free$/.test(m.id) }))
+    .sort((a, b) => (a.est ?? 99) - (b.est ?? 99));
+}
+
+async function orImage(a, notify, job) {
+  const pick = settings.orImage;
+  const data = await blobToB64(await apiPhoto(a.before));
+  const body = (mods) => ({
+    model: pick.id,
+    messages: [{ role: 'user', content: [
+      { type: 'text', text: imageEditPrompt(a) },
+      { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${data}` } },
+    ] }],
+    modalities: mods,
+    usage: { include: true },
+  });
+  const withText = (pick.mods || []).includes('text');
+  const tries = withText ? [['image', 'text'], ['image']] : [['image'], ['image', 'text']];
+  let j;
+  for (let v = 0; v < tries.length; v++) {
+    try { j = await orOnce('chat/completions', { body: body(tries[v]), job, timeout: 120000 }); break; } catch (e) {
+      if (e.status === 400 && v < tries.length - 1) continue;
+      throw e;
+    }
+  }
+  const msg = j.choices?.[0]?.message || {};
+  const parts = Array.isArray(msg.content) ? msg.content : [];
+  const url = msg.images?.[0]?.image_url?.url || parts.find((x) => x.type === 'image_url')?.image_url?.url;
+  if (!url) throw new ApiError('O modelo não devolveu imagem desta vez.', 'noimage');
+  const raw = await (await fetch(url)).blob();
+  const cost = Number(j.usage?.cost);
+  if (Number.isFinite(cost)) settings.setCost(pick.id, cost);
+  return { blob: (await compress(raw)).blob, cost: Number.isFinite(cost) ? cost : null, by: pick.name };
+}
+
+async function apiImage(a, notify, job) {
+  const lines = [];
+  if (settings.orKey && settings.orImage) {
+    try {
+      notify?.(`Gerando com ${settings.orImage.name}…`);
+      return await orImage(a, notify, job);
+    } catch (e) {
+      if (e.kind === 'cancel') throw e;
+      if (e.status === 402) e.message = 'Sem créditos no OpenRouter. Adicione em openrouter.ai/settings/credits.';
+      lines.push(`OpenRouter (${settings.orImage.id}) → ${e.status ? `HTTP ${e.status}` : e.kind}: ${(e.raw || e.message).slice(0, 200)}`);
+      if (!settings.key) { e.detail = `${stampNow()}\n${lines.join('\n')}`; throw e; }
+      notify?.('OpenRouter não gerou, tentando o Gemini…');
+    }
+  }
+  try {
+    return { blob: await geminiImage(a, notify, job), cost: null, by: 'Gemini' };
+  } catch (e) {
+    if (lines.length && e.kind !== 'cancel') e.detail = `${stampNow()}\n${lines.join('\n')}\n${(e.detail || '').split('\n').slice(1).join('\n')}`;
+    throw e;
+  }
 }
 
 /* Fila de trabalhos em segundo plano: { stage: 'plan' | 'image', t0 } por ciclo */
@@ -756,20 +834,20 @@ async function runAuto(id, { plan = true, image = true } = {}) {
         return;
       }
     }
-    if (image && rec && !rec.after && hasKey()) {
+    if (image && rec && !rec.after && hasImgAuto()) {
       const job = { stage: 'image', t0: Date.now(), note: '' };
       jobs.set(id, job);
       refreshIfOn(id);
       try {
-        const blob = await apiImage(rec, (n) => {
+        const out = await apiImage(rec, (n) => {
           job.note = n;
           const el = document.querySelector('.gen-overlay .led');
           if (el) el.textContent = n.toUpperCase();
         }, job);
-        await patch({ after: blob, imageError: null, imageErrorDetail: null });
+        await patch({ after: out.blob, afterBy: out.by, afterCost: out.cost, imageError: null, imageErrorDetail: null });
         renderDetail.demoed?.delete(id);
         fx.done();
-        toast('Prévia pronta! Arraste a linha para comparar.', { ms: 4500 });
+        toast(`Prévia pronta${out.cost != null ? ` · custou ${usd(out.cost)}` : ''}! Arraste a linha para comparar.`, { ms: 5000 });
       } catch (e) {
         if (e.kind === 'cancel') toast('Geração da imagem cancelada.');
         else await patch({ imageError: e.message, imageErrorDetail: e.detail || null });
@@ -1158,6 +1236,7 @@ function renderConfig() {
       <ol class="flow">
         <li class="${settings.orKey ? 'on' : ''}"><span><b>OpenRouter</b> · modelos gratuitos, tenta primeiro</span></li>
         <li class="${settings.key ? 'on' : ''}"><span><b>Gemini</b> · reserva do plano e imagem do depois</span></li>
+        <li class="${settings.orImage ? 'on' : ''}"><span><b>Imagem pelo OpenRouter</b> · modelo pago escolhido por você</span></li>
         <li class="on"><span><b>App do Gemini</b> · sempre disponível, um passo só</span></li>
       </ol>
     </section>
@@ -1186,6 +1265,21 @@ function renderConfig() {
       ],
       value: settings.key,
     })}
+
+    <section class="panel reveal" id="imgPanel">
+      <div class="panel-head"><span class="label">3 · Imagem do depois (OpenRouter)</span>
+        <span class="chip-led ${settings.orImage ? '' : 'off'}">${settings.orImage ? 'ATIVO' : 'DESLIGADO'}</span></div>
+      <p>Escolha um modelo pago do OpenRouter para gerar a imagem do depois aqui mesmo. Precisa de créditos na sua conta (US$ 5 a 10 duram centenas de imagens nos modelos baratos).</p>
+      <ol class="howto">
+        <li>Adicione créditos em <a href="https://openrouter.ai/settings/credits" target="_blank" rel="noopener">openrouter.ai/settings/credits</a>.</li>
+        <li>Toque em <b>Buscar modelos</b> e escolha um. Os preços são estimativas; o custo real de cada imagem aparece depois de gerar.</li>
+      </ol>
+      ${settings.orImage ? `<p class="current-pick">Escolhido: <b>${esc(settings.orImage.name)}</b>${settings.costs[settings.orImage.id] != null ? ` · última imagem custou <b>${usd(settings.costs[settings.orImage.id])}</b>` : ''}</p>` : ''}
+      <div class="row"><button class="btn" data-act="list-img" ${settings.orKey ? '' : 'disabled'}>${ic('image')} Buscar modelos</button>
+        ${settings.orImage ? `<button class="btn ghost danger" data-act="clear-img">Não usar</button>` : ''}</div>
+      ${settings.orKey ? '' : '<p class="hint" style="text-align:left;margin-top:8px">Salve a chave do OpenRouter primeiro.</p>'}
+      <div id="imgList"></div>
+    </section>
 
     <section class="panel reveal">
       <span class="label">Bom saber</span>
@@ -1251,6 +1345,42 @@ function renderConfig() {
         if (!confirm('Remover esta chave deste aparelho?')) return;
         if (k === 'or') settings.orKey = ''; else settings.key = '';
         fx.del();
+        render();
+        return;
+      case 'list-img': {
+        btn.disabled = true;
+        btn.innerHTML = `<span class="dot busy"></span> Buscando…`;
+        try {
+          const list = await listImageModels();
+          const box = $('#imgList');
+          if (!list.length) { box.innerHTML = '<p class="hint" style="text-align:left;margin-top:10px">Nenhum modelo de imagem que aceite foto foi encontrado.</p>'; return; }
+          const cur = settings.orImage?.id;
+          box.innerHTML = `<p class="hint" style="text-align:left;margin:14px 0 8px">${list.length} modelos aceitam foto · do mais barato ao mais caro</p>
+            <div class="img-models" role="radiogroup" aria-label="Modelo de imagem">
+            ${list.map((m, i) => `<button type="button" class="img-model" role="radio" aria-checked="${m.id === cur}" data-i="${i}">
+              <span class="mode-led"></span>
+              <strong>${esc(m.name)}</strong>
+              <small>${m.free ? 'grátis' : m.est != null ? `~${usd(m.est)} por imagem (estimativa)` : 'preço: veja no site'}${settings.costs[m.id] != null ? ` · real: ${usd(settings.costs[m.id])}` : ''}${/gemini.*image|nano.?banana/i.test(m.id + m.name) ? ' · mais fiel ao cômodo' : ''}</small>
+              <code>${esc(m.id)}</code>
+            </button>`).join('')}</div>`;
+          box.querySelectorAll('.img-model').forEach((b) => b.addEventListener('click', () => {
+            const m = list[+b.dataset.i];
+            settings.orImage = { id: m.id, name: m.name, mods: m.mods };
+            fx.ok();
+            toast(`Imagem do depois: ${m.name}`);
+            render();
+          }));
+        } catch (err) {
+          toast(err.message, { ms: 5000 });
+        } finally {
+          btn.disabled = false;
+          btn.innerHTML = `${ic('image')} Buscar modelos`;
+        }
+        return;
+      }
+      case 'clear-img':
+        settings.orImage = null;
+        fx.tap();
         render();
         return;
       case 'reset-models':
@@ -1320,7 +1450,7 @@ async function renderDetail(id) {
        </div>`
     : `<div class="viewer reveal ${job ? 'working' : ''}"><img src="${blobUrl(a.before)}" alt="Foto do cômodo"><span class="badge">ANTES</span>
          ${job?.stage === 'image' ? `<div class="gen-overlay"><span class="dot busy"></span><span class="led small">GERANDO A PRÉVIA DO DEPOIS…</span><button class="ov-cancel" data-act="cancel-job" aria-label="Cancelar geração da imagem">${ic('back')} Cancelar</button></div>` : ''}
-         ${hasPlan && !job ? `<button class="btn primary cta" data-act="${hasKey() && !a.imageError ? 'gen-image' : 'goto-preview'}">${ic('spark')} Ver como vai ficar</button>` : ''}</div>`;
+         ${hasPlan && !job ? `<button class="btn primary cta" data-act="${hasImgAuto() && !a.imageError ? 'gen-image' : 'goto-preview'}">${ic('spark')} Ver como vai ficar</button>` : ''}</div>`;
 
   /* Assistente Gemini */
   const pipeHead = `<div class="pipe-head"><span class="gem">${ic('spark')}</span><div><span class="label">Assistente</span><h2>Gemini</h2></div>
@@ -1376,12 +1506,13 @@ async function renderDetail(id) {
     <div class="tool" id="stage3">
       <h3>${a.after ? 'Imagem do depois' : 'Ver como vai ficar'}</h3>
       ${a.imageError
-        ? `<p class="warn">${ic('alert')}<span>A chave gratuita não gerou a imagem: ${esc(a.imageError)} Faça pelo app do Gemini, em um passo só.</span></p>
+        ? `<p class="warn">${ic('alert')}<span>Não deu para gerar a imagem automaticamente: ${esc(a.imageError)} Você pode fazer pelo app do Gemini, em um passo só.</span></p>
            ${a.imageErrorDetail ? `<details class="prompt"><summary>Detalhes técnicos</summary><pre>${esc(a.imageErrorDetail)}</pre></details>` : ''}`
-        : `<p>${hasKey() ? 'Gere a imagem aqui mesmo ou pelo app do Gemini.' : 'Envie a foto ao Gemini, salve a imagem gerada e escolha-a aqui.'}</p>`}
+        : `<p>${hasImgAuto() ? `Gere a imagem aqui mesmo${settings.orKey && settings.orImage ? ` (${esc(settings.orImage.name)}${settings.costs[settings.orImage.id] != null ? `, última custou ${usd(settings.costs[settings.orImage.id])}` : ''})` : ''} ou pelo app do Gemini.` : 'Envie a foto ao Gemini, salve a imagem gerada e escolha-a aqui. Para gerar aqui mesmo, escolha um modelo de imagem nas Configurações.'}</p>`}
+      ${a.after && a.afterBy ? `<p class="hint" style="text-align:left;margin-top:6px">Imagem atual: ${esc(a.afterBy)}${a.afterCost != null ? ` · ${usd(a.afterCost)}` : ''}</p>` : ''}
       <div class="actions">
-        ${hasKey() ? `<button class="btn ${a.imageError || a.after ? '' : 'primary'}" data-act="gen-image" ${busy}>${ic('bolt')} ${a.after ? 'Gerar outra' : 'Gerar automaticamente'}</button>` : ''}
-        <button class="btn ${(!hasKey() || a.imageError) && !a.after ? 'primary' : ''}" data-act="send-image-app">${ic('send')} Gerar no app Gemini</button>
+        ${hasImgAuto() ? `<button class="btn ${a.imageError || a.after ? '' : 'primary'}" data-act="gen-image" ${busy}>${ic('bolt')} ${a.after ? 'Gerar outra' : 'Gerar automaticamente'}</button>` : ''}
+        <button class="btn ${(!hasImgAuto() || a.imageError) && !a.after ? 'primary' : ''}" data-act="send-image-app">${ic('send')} Gerar no app Gemini</button>
         <label class="btn">${ic('image')} ${a.after ? 'Trocar' : 'Escolher'} imagem do depois<input class="sr-file" type="file" accept="image/*" id="afterFile"></label>
       </div>
       <details class="prompt"><summary>Ver o pedido</summary><pre>${esc(imageEditPrompt(a))}</pre></details>
@@ -1656,7 +1787,7 @@ async function renderDetail(id) {
         return;
       }
       case 'gen-image': {
-        if (!hasKey()) return;
+        if (!hasImgAuto()) return (location.hash = 'config');
         fx.start();
         runAuto(a.id, { plan: false, image: true });
         window.scrollTo({ top: 0, behavior: reduceMotion ? 'auto' : 'smooth' });
@@ -1745,7 +1876,7 @@ async function renderDetail(id) {
         const { blob } = await compress(e.target.files[0]);
         renderDetail.demoed?.delete(a.id);
         fx.ok();
-        await save({ after: blob });
+        await save({ after: blob, afterBy: null, afterCost: null });
         window.scrollTo({ top: 0, behavior: reduceMotion ? 'auto' : 'smooth' });
         toast('Arraste a linha para comparar o antes e o depois.');
       } catch (err) { toast(err.message); }
